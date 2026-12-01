@@ -8,6 +8,7 @@ use crate::{
     commit_view::CommitView,
     git_status_icon,
 };
+use anyhow::Context as _;
 use collections::{BTreeMap, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
@@ -4853,7 +4854,11 @@ impl workspace::SerializableItem for GitGraph {
         cx: &mut App,
     ) -> Task<gpui::Result<Entity<Self>>> {
         let db = persistence::GitGraphsDb::global(cx);
-        let Some((
+        let saved = match db.get_git_graph(item_id, workspace_id) {
+            Ok(saved) => saved,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let (
             repo_work_path,
             log_source_type,
             log_source_value,
@@ -4862,10 +4867,7 @@ impl workspace::SerializableItem for GitGraph {
             search_query,
             search_case_sensitive,
             hidden_columns,
-        )) = db.get_git_graph(item_id, workspace_id).ok().flatten()
-        else {
-            return Task::ready(Err(anyhow::anyhow!("No git graph to deserialize")));
-        };
+        ) = saved.unwrap_or_default();
 
         let state = persistence::SerializedGitGraphState {
             log_source_type,
@@ -4886,19 +4888,23 @@ impl workspace::SerializableItem for GitGraph {
             wait.await;
 
             cx.update_window(window_handle, |_, window, cx| {
-                let path = repo_work_path.as_path();
-
-                let repositories = git_store.read(cx).repositories();
-                let repo_id = repositories.iter().find_map(|(&repo_id, repo)| {
-                    if repo.read(cx).snapshot().work_directory_abs_path.as_ref() == path {
-                        Some(repo_id)
-                    } else {
-                        None
-                    }
-                });
-
-                let Some(repo_id) = repo_id else {
-                    return Err(anyhow::anyhow!("Repository not found for path: {:?}", path));
+                let store = git_store.read(cx);
+                let repo_id = if let Some(path) = &repo_work_path {
+                    store
+                        .repositories()
+                        .iter()
+                        .find_map(|(&id, repo)| {
+                            (repo.read(cx).snapshot().work_directory_abs_path.as_ref()
+                                == path.as_path())
+                            .then_some(id)
+                        })
+                        .with_context(|| format!("Repository not found for path: {path:?}"))?
+                } else {
+                    store
+                        .active_repository()
+                        .context("No repository available to restore the Git Graph")?
+                        .read(cx)
+                        .id
                 };
 
                 let log_source = persistence::deserialize_log_source(&state);
@@ -5186,7 +5192,7 @@ mod persistence {
                 item_id: workspace::ItemId,
                 workspace_id: workspace::WorkspaceId
             ) -> Result<Option<(
-                PathBuf,
+                Option<PathBuf>,
                 Option<i32>,
                 Option<String>,
                 Option<i32>,
@@ -6731,6 +6737,23 @@ mod tests {
             .next_id()
             .await
             .expect("should create workspace id");
+        let graph_without_saved_state = cx
+            .update(|window, cx| {
+                <GitGraph as workspace::SerializableItem>::deserialize(
+                    project.clone(),
+                    workspace_weak.clone(),
+                    workspace_id,
+                    item_id,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("restore the graph from the active repository without saved state");
+        graph_without_saved_state.read_with(&*cx, |graph, cx| {
+            assert_eq!(graph.repo_id, repository.read(cx).id);
+        });
+
         let db = cx.read(|cx| persistence::GitGraphsDb::global(cx));
         // Hide the "Date" column (index 2 in the non-path-history layout).
         let hidden_columns =
