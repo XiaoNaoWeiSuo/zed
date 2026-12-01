@@ -42,9 +42,9 @@ use language_model::{
     CompletionIntent, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelId, LanguageModelImage, LanguageModelProviderId, LanguageModelRegistry,
     LanguageModelRequest, LanguageModelRequestMessage, LanguageModelRequestTool,
-    LanguageModelToolResult, LanguageModelToolResultContent, LanguageModelToolUse,
-    LanguageModelToolUseId, MessageContent, ProviderErrorCategory, Role, SelectedModel, Speed,
-    StopReason, TokenUsage,
+    LanguageModelToolChoice, LanguageModelToolResult, LanguageModelToolResultContent,
+    LanguageModelToolUse, LanguageModelToolUseId, MessageContent, PromptCompactionStrategy,
+    ProviderErrorCategory, Role, SelectedModel, Speed, StopReason, TokenUsage,
 };
 use project::{Project, trusted_worktrees::TrustedWorktrees};
 use prompt_store::ProjectContext;
@@ -6784,58 +6784,8 @@ impl Thread {
         let model = self
             .model()
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
-        let sandboxing_enabled = crate::sandboxing::sandboxing_enabled(cx);
         let tools = if let Some(turn) = self.running_turn.as_ref() {
-            turn.tools
-                .iter()
-                .map(|(tool_name, tool)| {
-                    log::trace!("Including tool: {}", tool_name);
-                    let mut description = tool.description().to_string();
-                    let mut schema = tool.input_schema();
-                    // TEMPORARY (sandboxing feature flag): with the flag off,
-                    // the fetch and create_directory descriptions/schemas must
-                    // not advertise sandbox-dependent behavior (host grants,
-                    // out-of-project creation via the `reason` field), since
-                    // the corresponding runtime paths are disabled. Restore
-                    // the pre-sandboxing model-facing surface here rather than
-                    // forking the tools; delete this when the flag is removed
-                    // again.
-                    if !sandboxing_enabled {
-                        if tool_name.as_ref() == FetchTool::NAME {
-                            description =
-                                "Fetches a URL and returns the content as Markdown.".to_string();
-                        } else if tool_name.as_ref() == CreateDirectoryTool::NAME {
-                            description = "Creates a new directory at the specified path within \
-                                the project. Returns confirmation that the directory was \
-                                created.\n\nThis tool creates a directory and all necessary \
-                                parent directories. It should be used whenever you need to \
-                                create new directories within the project.\nThe only supported \
-                                path outside the project is `~/.agents/skills` or a descendant, \
-                                for global agent skills."
-                                .to_string();
-                            if let Some(properties) = schema
-                                .get_mut("properties")
-                                .and_then(|value| value.as_object_mut())
-                            {
-                                properties.remove("reason");
-                            }
-                        }
-                    }
-                    if turn.tools.contains_key(crate::HelpTool::NAME)
-                        && crate::built_in_tool(tool_name).is_some()
-                        && tool_name.as_ref() != crate::HelpTool::NAME
-                    {
-                        description = compact_tool_description(&description);
-                        compact_schema_documentation(&mut schema);
-                    }
-                    LanguageModelRequestTool::function(
-                        tool_name.to_string(),
-                        description,
-                        schema,
-                        tool.supports_input_streaming(),
-                    )
-                })
-                .collect::<Vec<_>>()
+            build_request_tools(&turn.tools, cx)
         } else {
             Vec::new()
         };
@@ -7656,13 +7606,53 @@ impl Thread {
         model: &LanguageModel,
         cx: &App,
     ) -> LanguageModelRequest {
+        let uses_thread_model = self.model().is_some_and(|thread_model| {
+            thread_model.provider_id == model.provider_id && thread_model.id == model.id
+        });
+        let preserves_request_prefix = uses_thread_model
+            && model.prompt_compaction_strategy()
+                == PromptCompactionStrategy::PreserveRequestPrefix;
+        let enabled_tools = if preserves_request_prefix
+            && model.supports_tools()
+            && model.supports_tool_choice(LanguageModelToolChoice::None)
+        {
+            self.enabled_tools(cx)
+        } else {
+            BTreeMap::new()
+        };
+        let available_tools: Vec<SharedString> = enabled_tools.keys().cloned().collect();
+        let tools = build_request_tools(&enabled_tools, cx);
+        // Keeping the tool definitions preserves the cached prefix, but
+        // compaction can't execute or retain tool calls.
+        let tool_choice = (!tools.is_empty()).then_some(LanguageModelToolChoice::None);
+        let (thinking_allowed, thinking_effort) = if preserves_request_prefix {
+            (
+                self.thinking_enabled || !model.supports_disabling_thinking(),
+                self.thinking_effort.clone(),
+            )
+        } else {
+            (false, None)
+        };
+
         let mut request = LanguageModelRequest {
             thread_id: Some(self.id.to_string()),
+            prompt_cache_key: None,
             prompt_id: Some(self.prompt_id.to_string()),
             intent: Some(CompletionIntent::ThreadContextSummarization),
+            messages: self.build_request_messages_until(available_tools.clone(), insertion_ix),
+            tools,
+            tool_choice,
+            stop: Vec::new(),
             temperature: AgentSettings::temperature_for_model(&model, cx),
-            messages: self.build_request_messages_until(Vec::new(), insertion_ix),
-            ..Default::default()
+            thinking_allowed,
+            thinking_effort,
+            speed: if preserves_request_prefix {
+                self.speed()
+            } else {
+                None
+            },
+            compact_at_tokens: None,
+            max_output_tokens: None,
         };
 
         if let Some(last_message) = request.messages.last_mut() {
@@ -7671,7 +7661,7 @@ impl Thread {
         request
             .messages
             .push(harness_request_message(append_harness_context_text(
-                self.build_harness_environment(&[], cx),
+                self.build_harness_environment(&available_tools, cx),
                 &self.harness_runtime_text(None, false),
             )));
 
@@ -7887,6 +7877,62 @@ fn subagent_partial_output_from_messages(
         .collect::<Vec<_>>();
     text_messages.reverse();
     text_messages.join("\n\n")
+}
+
+fn build_request_tools(
+    tools: &BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    cx: &App,
+) -> Vec<LanguageModelRequestTool> {
+    let sandboxing_enabled = crate::sandboxing::sandboxing_enabled(cx);
+    tools
+        .iter()
+        .map(|(tool_name, tool)| {
+            log::trace!("Including tool: {}", tool_name);
+            let mut description = tool.description().to_string();
+            let mut schema = tool.input_schema();
+            // TEMPORARY (sandboxing feature flag): with the flag off,
+            // the fetch and create_directory descriptions/schemas must
+            // not advertise sandbox-dependent behavior (host grants,
+            // out-of-project creation via the `reason` field), since
+            // the corresponding runtime paths are disabled. Restore
+            // the pre-sandboxing model-facing surface here rather than
+            // forking the tools; delete this when the flag is removed
+            // again.
+            if !sandboxing_enabled {
+                if tool_name.as_ref() == FetchTool::NAME {
+                    description = "Fetches a URL and returns the content as Markdown.".to_string();
+                } else if tool_name.as_ref() == CreateDirectoryTool::NAME {
+                    description = "Creates a new directory at the specified path within \
+                        the project. Returns confirmation that the directory was \
+                        created.\n\nThis tool creates a directory and all necessary \
+                        parent directories. It should be used whenever you need to \
+                        create new directories within the project.\nThe only supported \
+                        path outside the project is `~/.agents/skills` or a descendant, \
+                        for global agent skills."
+                        .to_string();
+                    if let Some(properties) = schema
+                        .get_mut("properties")
+                        .and_then(|value| value.as_object_mut())
+                    {
+                        properties.remove("reason");
+                    }
+                }
+            }
+            if tools.contains_key(crate::HelpTool::NAME)
+                && crate::built_in_tool(tool_name).is_some()
+                && tool_name.as_ref() != crate::HelpTool::NAME
+            {
+                description = compact_tool_description(&description);
+                compact_schema_documentation(&mut schema);
+            }
+            LanguageModelRequestTool::function(
+                tool_name.to_string(),
+                description,
+                schema,
+                tool.supports_input_streaming(),
+            )
+        })
+        .collect()
 }
 
 fn total_input_tokens(usage: language_model::TokenUsage) -> u64 {
@@ -13382,6 +13428,67 @@ mod tests {
 
     /// When `agent.compaction_model` is configured, manual `/compact` streams
     /// to the configured model rather than the thread's primary model.
+    #[gpui::test]
+    async fn test_compaction_rebuilds_prompt_without_opt_in(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let model = fake.update_model("fake", |model| {
+            model.supports_tools = true;
+            model.tool_choice_support = language_model::LanguageModelToolChoiceSupport::ALL;
+            model.supports_thinking = true;
+        });
+
+        let request = cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_thinking_enabled(true, cx);
+                thread.set_thinking_effort(Some("high".to_string()), cx);
+                thread.set_speed(Speed::Fast, cx);
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "old user"));
+                thread.build_compaction_request(thread.messages.len(), &model, cx)
+            })
+        });
+
+        assert!(request.tools.is_empty());
+        assert_eq!(request.tool_choice, None);
+        assert!(!request.thinking_allowed);
+        assert_eq!(request.thinking_effort, None);
+        assert_eq!(request.speed, None);
+    }
+
+    #[gpui::test]
+    async fn test_compaction_preserves_request_prefix_when_enabled(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let model = fake.update_model("fake", |model| {
+            model.supports_tools = true;
+            model.tool_choice_support = language_model::LanguageModelToolChoiceSupport::ALL;
+            model.supports_thinking = true;
+            model.prompt_compaction_strategy = PromptCompactionStrategy::PreserveRequestPrefix;
+        });
+
+        let request = cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_thinking_enabled(true, cx);
+                thread.set_thinking_effort(Some("high".to_string()), cx);
+                thread.set_speed(Speed::Fast, cx);
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "old user"));
+                thread.build_compaction_request(thread.messages.len(), &model, cx)
+            })
+        });
+
+        assert!(request.thinking_allowed);
+        assert_eq!(request.thinking_effort, Some("high".to_string()));
+        assert_eq!(request.speed, Some(Speed::Fast));
+        assert_eq!(
+            request.tool_choice,
+            (!request.tools.is_empty()).then_some(LanguageModelToolChoice::None)
+        );
+    }
+
     #[gpui::test]
     async fn test_compaction_uses_configured_compaction_model(cx: &mut TestAppContext) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
