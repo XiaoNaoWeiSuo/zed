@@ -1593,6 +1593,19 @@ impl CustomAgentServerSettings {
         }
     }
 
+    pub fn default_config_options(&self) -> &HashMap<String, AgentConfigOptionValue> {
+        match self {
+            CustomAgentServerSettings::Custom {
+                default_config_options,
+                ..
+            }
+            | CustomAgentServerSettings::Registry {
+                default_config_options,
+                ..
+            } => default_config_options,
+        }
+    }
+
     pub fn default_config_option(&self, config_id: &str) -> Option<&AgentConfigOptionValue> {
         match self {
             CustomAgentServerSettings::Custom {

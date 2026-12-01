@@ -39,7 +39,7 @@ use acp_thread::{
     AgentSessionListRequest, AgentSessionListResponse, ClientUserMessageId, ProcessOutput,
     TokenUsageRatio,
 };
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use agent_skills::{
     AGENTS_DIR_NAME, MAX_SKILL_DESCRIPTIONS_SIZE, MAX_SKILL_FILE_SIZE, ProjectSkillGroup,
     SKILL_FILE_NAME, Skill, SkillIndex, SkillLoadError, SkillLoadWarning, SkillScopeId,
@@ -943,6 +943,8 @@ impl NativeAgent {
         let session_id = thread.id().clone();
         let parent_session_id = thread.parent_thread_id();
         let title = thread.title();
+        let is_subagent = thread.is_subagent();
+        let subagent_title = title.clone();
         let draft_prompt = thread.draft_prompt().map(Vec::from);
         let scroll_position = thread.ui_scroll_position();
         let token_usage = thread.latest_token_usage();
@@ -962,6 +964,13 @@ impl NativeAgent {
                 cx,
             )
             .with_local_user_turn_timing();
+            if is_subagent {
+                acp_thread.set_subagent_association(acp_thread::subagents::SubagentAssociation {
+                    title: subagent_title,
+                    description: None,
+                    can_cancel: true,
+                });
+            }
             acp_thread.set_draft_prompt(draft_prompt, cx);
             acp_thread.set_ui_scroll_position(scroll_position);
             acp_thread.update_token_usage(token_usage, cx);
@@ -1860,7 +1869,7 @@ impl NativeAgent {
         let Some(state) = project_state else {
             return Vec::new();
         };
-        let compact_command = acp_v2::AvailableCommand::new(
+        let compact_command = acp_v2::Command::new(
             COMPACT_COMMAND_NAME,
             "Summarize the conversation so far to free up context",
         )
@@ -1869,7 +1878,7 @@ impl NativeAgent {
         ));
 
         let goal_command =
-            acp_v2::AvailableCommand::new(GOAL_COMMAND_NAME, "Create and start a sustained goal")
+            acp_v2::Command::new(GOAL_COMMAND_NAME, "Create and start a sustained goal")
                 .input(acp_v2::AvailableCommandInput::Text(
                     acp_v2::TextCommandInput::new("<objective>"),
                 ))
@@ -1877,7 +1886,7 @@ impl NativeAgent {
                     acp_thread::CommandCategory::Native,
                 ));
 
-        let handoff_command = acp_v2::AvailableCommand::new(
+        let handoff_command = acp_v2::Command::new(
             HANDOFF_COMMAND_NAME,
             "Save a project handoff so a later session can resume",
         )
@@ -1888,7 +1897,7 @@ impl NativeAgent {
             acp_thread::CommandCategory::Native,
         ));
 
-        let checkpoint_command = acp_v2::AvailableCommand::new(
+        let checkpoint_command = acp_v2::Command::new(
             CHECKPOINT_COMMAND_NAME,
             "Read saved project memory and continue from it",
         )
@@ -1926,7 +1935,7 @@ impl NativeAgent {
             };
 
             let mut command =
-                acp_v2::AvailableCommand::new(name, prompt.description.clone().unwrap_or_default())
+                acp_v2::Command::new(name, prompt.description.clone().unwrap_or_default())
                     .meta(acp_thread::meta_with_command_category(
                         acp_thread::CommandCategory::Mcp,
                     ));
@@ -1957,6 +1966,7 @@ impl NativeAgent {
         ]
         .into_iter()
         .chain(mcp_commands)
+        .map(acp_v2::AvailableCommand::Command)
         .collect()
     }
 
@@ -2053,6 +2063,28 @@ impl NativeAgent {
                     })
                     .await
                     .map_err(Arc::new)?;
+                    let outcomes = thread.read_with(cx, |thread, _| {
+                        thread
+                            .subagent_outcomes()
+                            .iter()
+                            .map(|outcome| {
+                                (
+                                    outcome.entry_count,
+                                    acp_v2::StateUpdate::Idle(
+                                        acp_v2::IdleStateUpdate::new()
+                                            .stop_reason(outcome.stop_reason.clone()),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    if !outcomes.is_empty() {
+                        acp_thread
+                            .update(cx, |acp_thread, cx| {
+                                acp_thread.restore_subagent_outcomes(outcomes, cx)
+                            })
+                            .map_err(Arc::new)?;
+                    }
                     Ok(acp_thread)
                 }
             })
@@ -3071,6 +3103,24 @@ impl NativeAgentConnection {
                     Err(error)
                 }
             };
+            // Save a subagent's outcome on its thread too, so reopening it shows the latest
+            // run, including a retry from the subagent's own view. When the parent's tool
+            // call drives the run, `NativeSubagentHandle::send` replaces this with its verdict.
+            if thread.read_with(cx, |thread, _| thread.is_subagent()) {
+                let outcome = acp_thread
+                    .read_with(cx, |acp_thread, _| match acp_thread.foreground_state() {
+                        Some(acp_v2::StateUpdate::Idle(idle)) => Some(SubagentOutcome {
+                            entry_count: acp_thread.entries().len(),
+                            stop_reason: idle.stop_reason.clone()?,
+                        }),
+                        _ => None,
+                    })
+                    .log_err()
+                    .flatten();
+                if let Some(outcome) = outcome {
+                    thread.update(cx, |thread, cx| thread.record_subagent_outcome(outcome, cx));
+                }
+            }
             if completion.send(result).is_err() {
                 log::debug!("Native completion observer was dropped");
             }
@@ -3421,36 +3471,22 @@ impl acp_thread::AgentModelSelector for NativeAgentModelSelector {
         } = agent_settings::language_model_to_selection(&model, favorite.as_ref());
 
         thread.update(cx, |thread, cx| {
-            thread.set_model(model.clone(), cx);
-            thread.set_thinking_effort(effort.clone(), cx);
+            thread.set_model(model, cx);
+            thread.set_thinking_effort(effort, cx);
             thread.set_thinking_enabled(enable_thinking, cx);
             if let Some(speed) = speed {
-                thread.set_speed(speed, cx);
+                thread.set_speed(Some(speed), cx);
             }
+            thread.save_default_model(cx);
         });
 
-        update_settings_file(
-            self.connection.0.read(cx).fs.clone(),
-            cx,
-            move |settings, cx| {
-                let provider = model.provider_id().0.to_string();
-                let model = model.id().0.to_string();
-                let enable_thinking = thread.read(cx).thinking_enabled();
-                let speed = thread.read(cx).speed();
-                settings
-                    .agent
-                    .get_or_insert_default()
-                    .set_model(LanguageModelSelection {
-                        provider: provider.into(),
-                        model,
-                        enable_thinking,
-                        effort,
-                        speed,
-                    });
-            },
-        );
-
         Task::ready(Ok(()))
+    }
+
+    fn mark_thread_only(&self, cx: &mut App) {
+        if let Some(thread) = self.connection.thread(&self.session_id, cx) {
+            thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
+        }
     }
 
     fn selected_model(&self, cx: &mut App) -> Task<Result<acp_thread::AgentModelInfo>> {
@@ -4489,6 +4525,7 @@ impl SubagentHandle for NativeSubagentHandle {
                 &response,
                 Ok(acp_v2::StopReason::Cancelled | acp_v2::StopReason::Refusal)
             );
+            let response_stop_reason = response.as_ref().ok().cloned();
             let result = match response {
                 Ok(reason) => match reason {
                     acp_v2::StopReason::Cancelled => Err(anyhow!("User canceled")),
@@ -4530,7 +4567,7 @@ impl SubagentHandle for NativeSubagentHandle {
                 })
                 .ok();
 
-            if discard_partial_output {
+            let result = if discard_partial_output {
                 result
             } else {
                 result.map_err(|error| {
@@ -4544,7 +4581,53 @@ impl SubagentHandle for NativeSubagentHandle {
                         anyhow!("{error:#}\n\nPartial subagent output (last 3 messages, up to 4096 characters each):\n\n{partial_output}")
                     }
                 })
-            }
+            };
+
+            // The run's own idle state only says how the model stopped. Report the verdict
+            // the parent's tool call gets, so the subagent's cards agree with it.
+            let stop_reason = match (&result, response_stop_reason) {
+                (Ok(_), Some(reason))
+                | (
+                    Err(_),
+                    Some(
+                        reason @ (acp_v2::StopReason::Cancelled
+                        | acp_v2::StopReason::MaxTokens
+                        | acp_v2::StopReason::MaxTurnRequests
+                        | acp_v2::StopReason::Refusal),
+                    ),
+                ) => reason,
+                (result, _) => {
+                    let mut error = acp_v2::Error::internal_error();
+                    error.message = match result {
+                        Ok(_) => "The subagent stopped without a reason".to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new().error(error))
+                }
+            };
+            cx.update(|cx| {
+                let entry_count = acp_thread.read_with(cx, |thread, _| thread.entries().len())?;
+                thread.update(cx, |thread, cx| {
+                    thread.record_subagent_outcome(
+                        SubagentOutcome {
+                            entry_count,
+                            stop_reason: stop_reason.clone(),
+                        },
+                        cx,
+                    )
+                })?;
+                acp_thread.update(cx, |acp_thread, cx| {
+                    acp_thread.update_session_state(
+                        acp_v2::StateUpdate::Idle(
+                            acp_v2::IdleStateUpdate::new().stop_reason(stop_reason),
+                        ),
+                        cx,
+                    )
+                })
+            })
+            .log_err();
+
+            result
         })
     }
 }
@@ -6482,7 +6565,7 @@ mod internal_tests {
         let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
         let unknown = acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
             "_future",
-            std::collections::BTreeMap::from([("payload".into(), json!("private-payload"))]),
+            agent_client_protocol::schema::IndexMap::from([("payload".into(), json!("private-payload"))]),
         ));
 
         for text in ["ordinary prompt", "/compact"] {
@@ -6615,22 +6698,22 @@ mod internal_tests {
             assert!(
                 commands
                     .iter()
-                    .any(|command| command.name == COMPACT_COMMAND_NAME)
+                    .any(|command| command.name() == COMPACT_COMMAND_NAME)
             );
             assert!(
                 commands
                     .iter()
-                    .any(|command| command.name == GOAL_COMMAND_NAME)
+                    .any(|command| command.name() == GOAL_COMMAND_NAME)
             );
             assert!(
                 commands
                     .iter()
-                    .any(|command| command.name == HANDOFF_COMMAND_NAME)
+                    .any(|command| command.name() == HANDOFF_COMMAND_NAME)
             );
             assert!(
                 commands
                     .iter()
-                    .any(|command| command.name == CHECKPOINT_COMMAND_NAME)
+                    .any(|command| command.name() == CHECKPOINT_COMMAND_NAME)
             );
         });
     }
@@ -6851,7 +6934,7 @@ mod internal_tests {
                     &entry_id,
                     acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                         acp_v2::ElicitationAcceptAction::new().content(
-                            std::collections::BTreeMap::from([("choice".into(), answer.into())]),
+                            agent_client_protocol::schema::IndexMap::from([("choice".into(), answer.into())]),
                         ),
                     )),
                     cx,
@@ -9433,13 +9516,90 @@ mod internal_tests {
             .unwrap();
         cx.run_until_parked();
 
-        // Verify enable_thinking was written to settings as true.
         let settings_content = fs.load(paths::settings_file()).await.unwrap();
         let settings_json: serde_json::Value = serde_json::from_str(&settings_content).unwrap();
         // Selecting a model does not enable thinking implicitly.
         assert!(
             settings_json["agent"]["default_model"]["enable_thinking"] != json!(true),
             "selecting a model should not enable thinking implicitly"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_thread_only_model_selection_leaves_pending_default_save_intact(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(paths::settings_file(), b"{}".to_vec()).await;
+        let project = Project::test(fs.clone(), [], cx).await;
+
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let agent =
+            cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), fs.clone(), cx));
+        let connection = NativeAgentConnection(agent.clone());
+
+        let acp_thread = cx
+            .update(|cx| {
+                Rc::new(connection.clone()).new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = cx.update(|cx| acp_thread.read(cx).session_id().clone());
+
+        cx.update(|cx| {
+            let thinking_provider = Arc::new(FakeLanguageModelProvider::new(
+                LanguageModelProviderId::from("fake-corp".to_string()),
+                LanguageModelProviderName::from("Fake Corp".to_string()),
+            ));
+            thinking_provider.update_model("fake-thinking", |model| {
+                model.name = LanguageModelName::from("Fake Thinking".to_string());
+                model.supports_thinking = true;
+            });
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(thinking_provider, cx);
+            });
+        });
+        agent.update(cx, |agent, cx| agent.models.refresh_list(cx));
+
+        // The settings write for the first selection only runs once the file
+        // loads. Making the thread thread-only and switching away before then
+        // must not save the second model or leak its options into the first.
+        let selector = connection.model_selector(&session_id).unwrap();
+        cx.update(|cx| {
+            selector
+                .select_model(AgentModelId::new("fake-corp/fake-thinking"), cx)
+                .detach_and_log_err(cx);
+            selector.mark_thread_only(cx);
+            selector
+                .select_model(AgentModelId::new("fake/fake"), cx)
+                .detach_and_log_err(cx);
+        });
+        cx.run_until_parked();
+
+        agent.read_with(cx, |agent, _| {
+            let session = agent.sessions.get(&session_id).unwrap();
+            session.thread.read_with(cx, |thread, _| {
+                assert_eq!(thread.model().unwrap().id().0, "fake");
+                assert!(!thread.thinking_enabled());
+            });
+        });
+        let settings_content = fs.load(paths::settings_file()).await.unwrap();
+        let settings_json: serde_json::Value = serde_json::from_str(&settings_content).unwrap();
+        assert_eq!(
+            settings_json["agent"]["default_model"]["model"],
+            json!("fake-thinking")
+        );
+        assert_eq!(
+            settings_json["agent"]["default_model"]["enable_thinking"],
+            json!(false)
         );
     }
 
@@ -9636,6 +9796,8 @@ mod internal_tests {
             agent.sessions.get(&session_id).unwrap().thread.clone()
         });
         thread.update(cx, |thread, cx| thread.set_thinking_enabled(true, cx));
+        assert!(!thread.read_with(cx, |thread, _| thread.is_thread_only()));
+        cx.update(|cx| selector.mark_thread_only(cx));
 
         // Send a message so the thread gets persisted.
         let send = acp_thread.update(cx, |thread, cx| thread.send(vec!["Hello".into()], cx));
@@ -9671,6 +9833,7 @@ mod internal_tests {
                 thread.thinking_enabled(),
                 "thinking_enabled should be preserved when reloading a thread with a thinking model"
             );
+            assert!(thread.is_thread_only());
         });
 
         drop(reloaded_acp_thread);
@@ -10572,6 +10735,11 @@ mod internal_tests {
         );
 
         turn.thread
+            .update(cx, |thread, cx| thread.mark_thread_only(cx));
+        cx.run_until_parked();
+        assert!(turn.saved_thread().await.thread_only);
+
+        turn.thread
             .update(cx, |thread, cx| thread.set_title("Renamed".into(), cx));
         cx.run_until_parked();
         assert_eq!(turn.saved_thread().await.title, "Renamed");
@@ -10701,7 +10869,7 @@ mod internal_tests {
             serde_json::json!(null),
             serde_json::json!({"type": "activity"}),
         ] {
-            let meta = Some(agent_client_protocol::schema::v2::Meta::from_iter([(
+            let meta = Some(agent_client_protocol::v2::schema::Meta::from_iter([(
                 MESSAGE_PURPOSE_META_KEY.into(),
                 value,
             )]));
@@ -10917,7 +11085,7 @@ mod internal_tests {
                 &entry_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        std::collections::BTreeMap::from([("direction".into(), "B".into())]),
+                        agent_client_protocol::schema::IndexMap::from([("direction".into(), "B".into())]),
                     ),
                 )),
                 cx,
@@ -11184,7 +11352,7 @@ mod internal_tests {
                 &entry_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        std::collections::BTreeMap::from([("choice".into(), "Stop".into())]),
+                        agent_client_protocol::schema::IndexMap::from([("choice".into(), "Stop".into())]),
                     ),
                 )),
                 cx,

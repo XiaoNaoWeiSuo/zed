@@ -4,7 +4,7 @@ use acp_thread::{
     ClientUserMessageId, PermissionOptions, ProcessOutput, ThreadStatus,
 };
 use agent_client_protocol::schema::MaybeUndefined;
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{AgentProfileId, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT};
 use anyhow::Result;
 use client::{Client, RefreshLlmTokenListener, UserStore};
@@ -9018,6 +9018,98 @@ async fn test_subagent_context_limit_exceeded_without_partial_output(cx: &mut Te
     assert!(test.fake.is_stream_closed(&test.model, &request));
     test.fake.end_stream(&test.model, &request);
     assert_eq!(test.fake.pending_completions(), Vec::new());
+}
+
+#[gpui::test]
+async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
+    cx: &mut TestAppContext,
+) {
+    let test = SubagentCompactionTest::new(cx).await;
+    test.configure_compaction(false, 1_000_000, None, cx);
+    let session_id = test.handle.id();
+    let subagent = test._agent.read_with(cx, |agent, _| {
+        agent
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.acp_thread.upgrade())
+            .expect("registered subagent thread")
+    });
+
+    let send = test.send("task", cx);
+    test.fake.send_last_error(
+        &test.model,
+        LanguageModelCompletionError::from_http_status(
+            LanguageModelProviderName::new("test"),
+            http_client::StatusCode::BAD_REQUEST,
+            "request failed".to_string(),
+            None,
+        ),
+    );
+    test.fake.end_last(&test.model);
+    let error = send.await.expect_err("initial run should fail").to_string();
+    let failed_run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len());
+
+    // A retry from the subagent's own view doesn't go through the parent's tool call.
+    let retry = subagent.update(cx, |subagent, cx| subagent.retry(cx));
+    cx.run_until_parked();
+    test.fake.send_last_text(&test.model, "done");
+    test.fake.end_last(&test.model);
+    cx.run_until_parked();
+    retry.await.expect("retry submission should succeed");
+    let run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len() - 1);
+
+    let mut failure = acp_v2::Error::internal_error();
+    failure.message = error;
+    test.thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            thread.subagent_outcomes(),
+            [
+                SubagentOutcome {
+                    entry_count: failed_run_end,
+                    stop_reason: acp_v2::StopReason::Error(
+                        acp_v2::ErrorStopReason::new().error(failure)
+                    ),
+                },
+                SubagentOutcome {
+                    entry_count: run_end + 1,
+                    stop_reason: acp_v2::StopReason::EndTurn,
+                },
+            ]
+        )
+    });
+
+    let done = acp_v2::StateUpdate::Idle(
+        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+    );
+    let assert_done = |subagent: &Entity<AcpThread>, cx: &mut TestAppContext| {
+        subagent.read_with(cx, |subagent, _| {
+            assert_eq!(subagent.subagent_outcome_between(0, run_end), Some(&done));
+        });
+    };
+    assert_done(&subagent, cx);
+
+    let project = test
+        .thread
+        .read_with(cx, |thread, _| thread.project.clone());
+    let SubagentCompactionTest {
+        _agent: agent,
+        _acp_thread,
+        parent,
+        thread,
+        environment,
+        handle,
+        ..
+    } = test;
+    drop((_acp_thread, parent, thread, environment, handle, subagent));
+    cx.run_until_parked();
+    release_dropped_entities(cx);
+    agent.read_with(cx, |agent, _| assert!(agent.sessions.is_empty()));
+
+    let reloaded = agent
+        .update(cx, |agent, cx| agent.open_thread(session_id, project, cx))
+        .await
+        .expect("subagent should reload");
+    assert_done(&reloaded, cx);
 }
 
 #[gpui::test]

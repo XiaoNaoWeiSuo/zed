@@ -1,5 +1,5 @@
 use crate::{AcpThread, ElicitationStore, ReceiptSubmission};
-use agent_client_protocol::schema::{MaybeUndefined, v1 as acp_v1, v2 as acp_v2};
+use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet, IndexMap};
@@ -139,6 +139,12 @@ pub trait AgentConnection {
     /// only through their parent's announcements, and must never be loaded or resumed.
     fn announces_subagents(&self) -> bool {
         false
+    }
+
+    /// Whether cancelling a session's work answers its pending permission requests with
+    /// `cancelled` locally instead of waiting for the agent to cancel them.
+    fn answers_permission_requests_on_cancel(&self) -> bool {
+        true
     }
 
     /// Whether conversation teardown should invoke `close_session`.
@@ -583,6 +589,13 @@ pub struct ProtocolErrorInfo<'a> {
 
 impl<'a> ProtocolErrorInfo<'a> {
     pub fn from_error(error: &'a anyhow::Error) -> Option<Self> {
+        if let Some(error) = error.downcast_ref::<agent_client_protocol::Error>() {
+            return Some(Self {
+                code: error.code.into(),
+                message: &error.message,
+                data: error.data.as_ref(),
+            });
+        }
         if let Some(error) = error.downcast_ref::<acp_v1::Error>() {
             return Some(Self {
                 code: error.code.into(),
@@ -660,6 +673,11 @@ pub trait AgentModelSelector: 'static {
     /// # Returns
     /// A task resolving to `Ok(())` on success or an error.
     fn select_model(&self, model_id: AgentModelId, cx: &mut App) -> Task<Result<()>>;
+
+    /// Makes the session thread-only: from then on, the models selected in it
+    /// are no longer saved as the user's default. Agents that never save one
+    /// have nothing to do.
+    fn mark_thread_only(&self, _cx: &mut App) {}
 
     /// Retrieves the currently selected model for a specific session (thread).
     ///

@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 
 use gpui::{App, SharedString, Task, WeakEntity};
 use language_model::LanguageModelToolResultContent;
@@ -10,7 +10,7 @@ use crate::{
     AgentTool, ToolCallEventStream, ToolError, ToolErrorCategory, ToolInput, ToolRecovery,
     ToolSideEffect,
 };
-use agent_client_protocol::schema::v2::ToolKind;
+use agent_client_protocol::v2::schema::ToolKind;
 use anyhow::anyhow;
 
 /// Discover the currently available tool capabilities and retrieve detailed

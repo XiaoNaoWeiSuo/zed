@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use futures::{FutureExt, channel::oneshot, future::Shared};
 use gpui::{App, SharedString, Task};
@@ -453,7 +453,7 @@ fn build_schema(options: &[String], allow_free_text: bool) -> acp_v2::Elicitatio
 
 /// Extracts a non-empty string value for `key` from an elicitation response.
 fn string_field(
-    content: &BTreeMap<String, acp_v2::ElicitationContentValue>,
+    content: &agent_client_protocol::schema::IndexMap<String, acp_v2::ElicitationContentValue>,
     key: &str,
 ) -> Option<String> {
     match content.get(key) {
@@ -474,7 +474,7 @@ mod tests {
     fn accept_with(
         entries: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> acp_v2::CreateElicitationResponse {
-        let content: BTreeMap<String, acp_v2::ElicitationContentValue> = entries
+        let content: agent_client_protocol::schema::IndexMap<String, acp_v2::ElicitationContentValue> = entries
             .into_iter()
             .map(|(key, value)| {
                 (
@@ -688,7 +688,7 @@ mod tests {
         });
         let request = event_rx.expect_elicitation().await;
         assert_eq!(request.schema.properties.len(), 4);
-        let content = BTreeMap::from([
+        let content = agent_client_protocol::schema::IndexMap::from([
             (
                 "q00_choice".into(),
                 acp_v2::ElicitationContentValue::from("B"),

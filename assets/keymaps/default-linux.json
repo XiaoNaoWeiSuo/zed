@@ -234,6 +234,12 @@
     },
   },
   {
+    "context": "AcpThread > ThinkingEffortMenu",
+    "bindings": {
+      "ctrl-enter": "menu::SecondaryConfirm",
+    },
+  },
+  {
     "context": "AcpThread > ModeSelector",
     "bindings": {
       "ctrl-enter": "menu::Confirm",

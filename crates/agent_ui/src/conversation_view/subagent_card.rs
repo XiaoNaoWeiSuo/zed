@@ -2,7 +2,7 @@ use acp_thread::{
     AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, ToolCall, ToolCallContent,
     ToolCallStatus,
 };
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use gpui::{App, Entity, SharedString};
 use std::{fmt, ops::Range};
 
@@ -225,9 +225,10 @@ impl SubagentCardState {
                     matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(ix)
                 })
         });
-        let end = end
-            .unwrap_or_else(|| subagent.entries().len().saturating_sub(1))
-            .max(start);
+        let end = next_run_start
+            .unwrap_or(subagent.entries().len())
+            .saturating_sub(1)
+            .max(end.unwrap_or(start));
         // Native spawn_agent calls can be marked Completed as soon as the child
         // session is created. An open-ended session range means that the child
         // has not reported its result yet, so use its live state while active.

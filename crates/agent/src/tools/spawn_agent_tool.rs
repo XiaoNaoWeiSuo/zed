@@ -1,6 +1,6 @@
 use acp_thread::subagents::{SubagentLifecycle, SubagentTaskSnapshot};
 use acp_thread::{SUBAGENT_SESSION_INFO_META_KEY, SubagentSessionInfo};
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use futures::{FutureExt, future::Shared};
 use gpui::{App, SharedString, Task};

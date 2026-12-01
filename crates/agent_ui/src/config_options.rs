@@ -1,7 +1,7 @@
 use std::{rc::Rc, sync::Arc};
 
 use acp_thread::AgentSessionConfigOptions;
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use agent_servers::AgentServer;
 
 use collections::HashSet;
@@ -1567,7 +1567,7 @@ mod tests {
             "Mode",
             acp::SessionConfigKind::Other(acp::OtherSessionConfigKind::new(
                 "_future",
-                std::collections::BTreeMap::from([(
+                agent_client_protocol::schema::IndexMap::from([(
                     "currentValue".to_string(),
                     serde_json::json!({"opaque": [1, true]}),
                 )]),

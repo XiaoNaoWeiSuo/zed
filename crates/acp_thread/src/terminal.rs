@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::{MaybeUndefined, v1 as acp_v1, v2 as acp_v2};
+use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use anyhow::{Result, bail};
 use collections::HashMap;
 use futures::{FutureExt as _, future::Shared};
@@ -545,7 +545,7 @@ impl Terminal {
                 cx.spawn(async move |this, cx| {
                     let exit_status = command_task.await.map(Self::transform_exit_status);
                     let exit_status = acp_v2::TerminalExitStatus::new()
-                        .exit_code(exit_status.as_ref().map(|status| status.0))
+                        .exit_code(exit_status.as_ref().map(|status| i64::from(status.0)))
                         .signal(exit_status.and_then(|status| status.1));
 
                     this.update(cx, |this, cx| {
@@ -736,7 +736,7 @@ impl Terminal {
 
     fn exit_status_from_v1(status: acp_v1::TerminalExitStatus) -> acp_v2::TerminalExitStatus {
         acp_v2::TerminalExitStatus::new()
-            .exit_code(status.exit_code)
+            .exit_code(status.exit_code.map(i64::from))
             .signal(status.signal)
             .meta(status.meta)
     }

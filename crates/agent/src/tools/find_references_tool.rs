@@ -6,7 +6,7 @@ use crate::{
     AgentTool, ToolCallEventStream, ToolErrorCategory, ToolInput, ToolRecovery, ToolSideEffect,
     tool_error_json,
 };
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use gpui::{App, Entity, SharedString, Task};
 use project::Project;
 use schemars::JsonSchema;
