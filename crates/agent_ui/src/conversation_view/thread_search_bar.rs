@@ -340,6 +340,15 @@ impl ThreadSearchBar {
             return;
         };
 
+        // Search uses editor offsets (including normalized text and mention links),
+        // so it needs the same source even for rows the list has not laid out.
+        let entry_count = self.thread.read(cx).entries().len();
+        self.entry_view_state.update(cx, |state, cx| {
+            for index in 0..entry_count {
+                state.materialize_user_message(index, &self.thread, window, cx);
+            }
+        });
+
         let mut targets: Vec<SearchTarget> = Vec::new();
         let mut patch_buffers = Vec::new();
         let thread = self.thread.read(cx);

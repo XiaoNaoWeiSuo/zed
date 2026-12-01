@@ -293,8 +293,8 @@ impl EntryViewState {
         self.sync_entry_inner(index, thread, window, ToolCallSync::Live, cx);
     }
 
-    /// Like [`Self::sync_entry`], but skips the views of tool calls that are not
-    /// visible. Used when restoring a thread's history.
+    /// Restores focusable entries without filling historical message editors or
+    /// materializing tool call content that is not visible.
     pub fn sync_entry_initial(
         &mut self,
         index: usize,
@@ -303,6 +303,21 @@ impl EntryViewState {
         cx: &mut Context<Self>,
     ) {
         self.sync_entry_inner(index, thread, window, ToolCallSync::Restore, cx);
+    }
+
+    pub(crate) fn materialize_user_message(
+        &mut self,
+        index: usize,
+        thread: &Entity<AcpThread>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .entry(index)
+            .is_some_and(Entry::has_deferred_user_message)
+        {
+            self.sync_entry(index, thread, window, cx);
+        }
     }
 
     /// Materializes a tool call's diff and terminal views without running the
@@ -354,19 +369,21 @@ impl EntryViewState {
                     // Read-only messages cannot hold drafts, so focus must not
                     // block new content, nor should unchanged content reset their selection.
                     let was_read_only = editor.read(cx).editor().read(cx).read_only(cx);
-                    let refreshed_source = ((!was_read_only
-                        || *synced_source_version != source_version)
-                        && (!is_editable || !editor.focus_handle(cx).is_focused(window)))
+                    let refreshed_source = (synced_source_version.is_none()
+                        || ((!was_read_only || *synced_source_version != Some(source_version))
+                            && (!is_editable || !editor.focus_handle(cx).is_focused(window))))
                     .then(|| source_blocks.to_vec());
                     editor.update(cx, |editor, cx| editor.set_read_only(!is_editable, cx));
                     if let Some(source_blocks) = refreshed_source {
                         editor.update(cx, |editor, cx| {
                             editor.set_source_message(source_blocks, window, cx);
                         });
-                        *synced_source_version = source_version;
+                        *synced_source_version = Some(source_version);
                     }
                 } else {
-                    let source_blocks = source_blocks.to_vec();
+                    let source_blocks = (!matches!(tool_call_sync, ToolCallSync::Restore))
+                        .then(|| source_blocks.to_vec());
+                    let source_is_loaded = source_blocks.is_some();
                     let message_editor = cx.new(|cx| {
                         let mut editor = MessageEditor::new(
                             self.workspace.clone(),
@@ -385,7 +402,9 @@ impl EntryViewState {
                         if !is_editable {
                             editor.set_read_only(true, cx);
                         }
-                        editor.set_source_message(source_blocks, window, cx);
+                        if let Some(source_blocks) = source_blocks {
+                            editor.set_source_message(source_blocks, window, cx);
+                        }
                         editor
                     });
                     cx.subscribe(&message_editor, move |_, editor, event, cx| {
@@ -399,7 +418,7 @@ impl EntryViewState {
                         index,
                         Entry::UserMessage {
                             editor: message_editor,
-                            synced_source_version: source_version,
+                            synced_source_version: source_is_loaded.then_some(source_version),
                         },
                     );
                 }
@@ -752,7 +771,7 @@ pub struct ToolCallEntry {
 pub enum Entry {
     UserMessage {
         editor: Entity<MessageEditor>,
-        synced_source_version: acp_thread::MessageContentVersion,
+        synced_source_version: Option<acp_thread::MessageContentVersion>,
     },
     AssistantMessage(AssistantMessageEntry),
     SessionMessage {
@@ -775,6 +794,16 @@ impl Entry {
             Self::Elicitation { focus_handle } => Some(focus_handle.clone()),
             Self::ContextCompaction => None,
         }
+    }
+
+    pub(crate) fn has_deferred_user_message(&self) -> bool {
+        matches!(
+            self,
+            Self::UserMessage {
+                synced_source_version: None,
+                ..
+            }
+        )
     }
 
     pub fn message_editor(&self) -> Option<&Entity<MessageEditor>> {
@@ -996,6 +1025,65 @@ mod tests {
         assert_eq!(reindex_after_removal(5, &(2..4)), Some(3));
         // An empty removal range leaves indices untouched.
         assert_eq!(reindex_after_removal(3, &(2..2)), Some(3));
+    }
+
+    #[gpui::test]
+    async fn test_restore_defers_user_message_editor_source(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({})).await;
+        let root = Path::new(path!("/project"));
+        let project = Project::test(fs, [root], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|_, cx| connection.new_session(project.clone(), PathList::new(&[root]), cx))
+            .await
+            .expect("create session");
+        let source = "A historical paragraph.\n\n".repeat(1000);
+        thread.update(cx, |thread, cx| {
+            for (id, text) in [("historical", source.as_str()), ("other", "Second message")] {
+                thread
+                    .upsert_user_message(
+                        acp_v2::UserMessage::new(id).content(vec![text.into()]),
+                        cx,
+                    )
+                    .expect("replay user message");
+            }
+        });
+        let view_state = cx.new(|_| {
+            EntryViewState::new(
+                workspace.downgrade(),
+                project.downgrade(),
+                None,
+                Arc::new(RwLock::new(SessionCapabilities::default())),
+                "Test Agent".into(),
+            )
+        });
+        view_state.update_in(cx, |view_state, window, cx| {
+            for index in 0..2 {
+                view_state.sync_entry_initial(index, &thread, window, cx);
+                let entry = view_state.entry(index).expect("restored entry");
+                assert!(entry.has_deferred_user_message());
+                let editor = entry.message_editor().expect("focusable editor");
+                assert!(editor.read(cx).text(cx).is_empty());
+            }
+            let focus_before = view_state.entry(0).and_then(|entry| entry.focus_handle(cx));
+            view_state.materialize_user_message(0, &thread, window, cx);
+            let entry = view_state.entry(0).expect("materialized entry");
+            assert!(!entry.has_deferred_user_message());
+            assert_eq!(entry.focus_handle(cx), focus_before);
+            let editor = entry.message_editor().expect("materialized editor");
+            assert_eq!(editor.read(cx).text(cx), source);
+            assert!(
+                view_state
+                    .entry(1)
+                    .expect("other entry")
+                    .has_deferred_user_message()
+            );
+        });
     }
 
     #[gpui::test]

@@ -16,7 +16,11 @@ use sqlez::{
     connection::Connection,
     statement::Statement,
 };
-use std::{io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{
+    io::{BufWriter, ErrorKind, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 use ui::{App, SharedString};
 use util::{ResultExt, path_list::PathList};
 use zed_env_vars::ZED_STATELESS;
@@ -633,16 +637,25 @@ impl ThreadsDatabase {
                     Some(serialized_folder_paths.order),
                 )
             };
-        let json_data = serde_json::to_string(&SerializedThread {
-            thread,
-            version: DbThread::VERSION,
-        })?;
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), COMPRESSION_LEVEL)?;
+        {
+            let mut writer = BufWriter::with_capacity(
+                zstd::stream::write::Encoder::<Vec<u8>>::recommended_input_size(),
+                &mut encoder,
+            );
+            serde_json::to_writer(
+                &mut writer,
+                &SerializedThread {
+                    thread,
+                    version: DbThread::VERSION,
+                },
+            )?;
+            writer.flush()?;
+        }
+        let data = encoder.finish()?;
+        let data_type = DataType::Zstd;
 
         let connection = connection.lock();
-
-        let compressed = zstd::encode_all(json_data.as_bytes(), COMPRESSION_LEVEL)?;
-        let data_type = DataType::Zstd;
-        let data = compressed;
 
         // Use the thread's updated_at as created_at for new threads.
         // This ensures the creation time reflects when the thread was conceptually

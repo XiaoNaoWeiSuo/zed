@@ -8992,6 +8992,16 @@ impl ThreadView {
                 if compacted_history.is_some_and(|boundary| index < boundary) {
                     return Empty.into_any_element();
                 }
+                if this
+                    .entry_view_state
+                    .read(cx)
+                    .entry(index)
+                    .is_some_and(|entry| entry.has_deferred_user_message())
+                {
+                    this.entry_view_state.update(cx, |state, cx| {
+                        state.materialize_user_message(index, &this.thread, window, cx);
+                    });
+                }
                 let thread = this.thread.read(cx);
                 let entries = thread.entries();
                 if let Some(entry) = entries.get(index) {
