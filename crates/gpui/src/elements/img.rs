@@ -1,9 +1,9 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, decode_static_image,
-    decode_static_image_from_decoder, px,
+    AbsoluteLength, AnyElement, AnyImageCache, App, Asset, AssetLogger, AvailableSpace, Bounds,
+    DefiniteLength, Element, ElementId, Entity, GlobalElementId, Hitbox, Image, ImageCache,
+    InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, Length,
+    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, Size, StyleRefinement,
+    Styled, Task, Window, decode_static_image, decode_static_image_from_decoder, px,
 };
 use anyhow::Result;
 
@@ -129,6 +129,7 @@ where
 pub struct ImageStyle {
     grayscale: bool,
     object_fit: ObjectFit,
+    intrinsic_size_limit: Option<AbsoluteLength>,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
 }
@@ -138,6 +139,7 @@ impl Default for ImageStyle {
         Self {
             grayscale: false,
             object_fit: ObjectFit::Contain,
+            intrinsic_size_limit: None,
             loading: None,
             fallback: None,
         }
@@ -158,6 +160,13 @@ pub trait StyledImage: Sized {
     /// Set the object fit for the image.
     fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.image_style().object_fit = object_fit;
+        self
+    }
+
+    /// Limit both intrinsic dimensions and shrink to the available width, preserving the
+    /// image's aspect ratio. Applies when neither dimension is explicitly set.
+    fn constrain_intrinsic_size(mut self, limit: impl Into<AbsoluteLength>) -> Self {
+        self.image_style().intrinsic_size_limit = Some(limit.into());
         self
     }
 
@@ -345,7 +354,43 @@ impl Element for Img {
                                 frame_index = state.frame_index;
                             }
 
+                            if global_id.is_some()
+                                && frame_count > 1
+                                && window.is_window_active()
+                                && !cx.reduce_motion()
+                            {
+                                window.request_animation_frame();
+                            }
+
                             let image_size = data.render_size(frame_index);
+
+                            if let Some(limit) = self.style.intrinsic_size_limit
+                                && style.size.width == Length::Auto
+                                && style.size.height == Length::Auto
+                                && image_size.width > px(0.)
+                                && image_size.height > px(0.)
+                            {
+                                let limit = limit.to_pixels(window.rem_size());
+                                return window.request_measured_layout(
+                                    style,
+                                    move |known, available, _, _| {
+                                        let mut width_limit = limit;
+                                        if let AvailableSpace::Definite(width) = available.width {
+                                            width_limit = width_limit.min(width);
+                                        }
+                                        if let Some(width) = known.width {
+                                            width_limit = width_limit.min(width);
+                                        }
+                                        let scale = (width_limit / image_size.width)
+                                            .min(limit / image_size.height)
+                                            .clamp(0., 1.);
+                                        Size {
+                                            width: image_size.width * scale,
+                                            height: image_size.height * scale,
+                                        }
+                                    },
+                                );
+                            }
 
                             if style.aspect_ratio.is_none() {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
@@ -377,14 +422,6 @@ impl Element for Img {
                                     }
                                     _ => Length::Definite(image_size.height.into()),
                                 };
-                            }
-
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
-                            {
-                                window.request_animation_frame();
                             }
                         }
                         Some(_err) => {
@@ -896,6 +933,47 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    #[gpui::test]
+    fn intrinsic_image_limit_preserves_proportions(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (width, height, expected_width, expected_height) in [
+            (20, 10, 20., 10.),
+            (400, 200, 120., 60.),
+            (200, 400, 75., 150.),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(120.), px(300.)), |_, _| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(120.))
+                    .child(
+                        img(test_image_with_size(width, height))
+                            .self_start()
+                            .min_w_0()
+                            .max_w_full()
+                            .constrain_intrinsic_size(px(150.)),
+                    )
+                    .into_any_element()
+            });
+            let painted_size = window.update(|window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .map(|sprite| sprite.bounds.size)
+            });
+            let scale_factor = window.update(|window, _| window.scale_factor());
+            assert_eq!(
+                painted_size,
+                Some(size(
+                    px(expected_width).scale(scale_factor),
+                    px(expected_height).scale(scale_factor),
+                )),
+            );
+        }
     }
 
     #[gpui::test]

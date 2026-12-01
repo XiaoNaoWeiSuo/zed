@@ -69,6 +69,7 @@ pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> +
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
+type ImageClickCallback = Rc<dyn Fn(ImageSource, &mut Window, &mut App)>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
 pub type MermaidZoomCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -1783,6 +1784,7 @@ pub struct MarkdownElement {
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
+    image_preview: Option<(AbsoluteLength, ImageClickCallback)>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
@@ -1810,6 +1812,7 @@ impl MarkdownElement {
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
             image_resolver: None,
+            image_preview: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
@@ -1904,6 +1907,15 @@ impl MarkdownElement {
         self
     }
 
+    pub fn image_preview(
+        mut self,
+        thumbnail_limit: impl Into<AbsoluteLength>,
+        on_click: impl Fn(ImageSource, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.image_preview = Some((thumbnail_limit.into(), Rc::new(on_click)));
+        self
+    }
+
     pub fn image_resolver(
         mut self,
         resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
@@ -1981,6 +1993,12 @@ impl MarkdownElement {
             .flatten()
             .map(|link| link.destination_url.clone());
         let fallback_opens_image_url = enclosing_link_url.is_none();
+        let preview = self
+            .image_preview
+            .as_ref()
+            .filter(|_| !self.style.prevent_mouse_interaction);
+        let plain_image_preview = preview.filter(|_| fallback_opens_image_url);
+        let stop_fallback_propagation = plain_image_preview.is_some();
 
         let image_element = {
             let image_start = range.start;
@@ -2026,24 +2044,60 @@ impl MarkdownElement {
             } else {
                 wrapper
             };
-            wrapper.child(
-                img(source)
-                    .id(("markdown-image", range.start))
-                    .min_w_0()
-                    .max_w_full()
-                    .rounded_md()
-                    .mr_1()
-                    .mb_1()
-                    .when_some(height, |this, height| this.h(height))
-                    .when_some(width, |this, width| this.w(width))
-                    .with_fallback(move || {
-                        image_fallback_element(
-                            dest_url.clone(),
-                            alt_text.clone(),
-                            fallback_opens_image_url,
+            let preview_source = source.clone();
+            wrapper
+                .child(
+                    img(source)
+                        .id(("markdown-image", range.start))
+                        .min_w_0()
+                        .max_w_full()
+                        .rounded_md()
+                        .mr_1()
+                        .mb_1()
+                        .when_some(height, |this, height| this.h(height))
+                        .when_some(width, |this, width| this.w(width))
+                        .when_some(self.image_preview.as_ref(), |this, (limit, _)| {
+                            this.constrain_intrinsic_size(*limit)
+                        })
+                        .when_some(plain_image_preview, |this, (_, on_click)| {
+                            let source = preview_source.clone();
+                            let on_click = on_click.clone();
+                            this.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    on_click(source.clone(), window, cx);
+                                    cx.stop_propagation();
+                                })
+                        })
+                        .with_fallback(move || {
+                            image_fallback_element(
+                                dest_url.clone(),
+                                alt_text.clone(),
+                                fallback_opens_image_url,
+                                stop_fallback_propagation,
+                            )
+                        }),
+                )
+                .when_some(
+                    preview.filter(|_| !fallback_opens_image_url),
+                    |this, (_, on_click)| {
+                        let on_click = on_click.clone();
+                        this.flex().items_start().child(
+                            div()
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    IconButton::new("enlarge-linked-image", IconName::Maximize)
+                                        .icon_size(IconSize::XSmall)
+                                        .tooltip(Tooltip::text("Enlarge Image"))
+                                        .on_click(move |_, window, cx| {
+                                            on_click(preview_source.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                ),
                         )
-                    }),
-            )
+                    },
+                )
         };
 
         builder.push_image_child(image_element);
@@ -3525,6 +3579,7 @@ fn image_fallback_element(
     dest_url: SharedString,
     alt_text: Option<SharedString>,
     open_image_url_on_click: bool,
+    stop_propagation: bool,
 ) -> AnyElement {
     let link_label = alt_text
         .filter(|alt| !alt.is_empty())
@@ -3540,8 +3595,12 @@ fn image_fallback_element(
             "Image failed to load. Open `zed: log` for more details.",
         ))
         .when(open_image_url_on_click, |this| {
-            this.cursor_pointer()
-                .on_click(move |_, _, cx| cx.open_url(&dest_url))
+            this.cursor_pointer().on_click(move |_, _, cx| {
+                cx.open_url(&dest_url);
+                if stop_propagation {
+                    cx.stop_propagation();
+                }
+            })
         })
         .into_any_element()
 }
