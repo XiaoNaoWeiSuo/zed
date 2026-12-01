@@ -964,7 +964,9 @@ impl BufferStore {
 
         cx.background_spawn(async move {
             task.await.map_err(|e| {
-                if e.error_code() != ErrorCode::Internal {
+                if e.is::<file_content::BinaryFileError>() {
+                    anyhow!(file_content::BinaryFileError)
+                } else if e.error_code() != ErrorCode::Internal {
                     anyhow!(e.error_code())
                 } else {
                     anyhow!("{e}")

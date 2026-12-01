@@ -22,7 +22,7 @@ use buffer_diff::{
 use client::ProjectId;
 use collections::HashMap;
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
-use file_content::{decode_text, encode_text};
+use file_content::{BinaryFileError, decode_text, encode_text};
 use fs::{Fs, RemoveOptions};
 use futures::{
     FutureExt, SinkExt, Stream, StreamExt,
@@ -222,10 +222,7 @@ fn pending_hunks(
 
 fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     let text = decode_text(bytes)?.text;
-    anyhow::ensure!(
-        !is_binary_content(text.as_bytes()),
-        "Binary files are not supported"
-    );
+    anyhow::ensure!(!is_binary_content(text.as_bytes()), BinaryFileError);
     Ok(text)
 }
 

@@ -20,7 +20,7 @@ use gpui::{
 use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
 use multi_buffer::{MultiBuffer, PathKey};
 use project::{
-    ConflictSet, Project, ProjectPath,
+    BinaryFileError, ConflictSet, Project, ProjectPath,
     git_store::{
         Repository,
         diff_buffer_list::{self, BranchDiffEvent, DiffBase},
@@ -699,7 +699,10 @@ impl DiffMultibuffer {
             // Buffered loads can already be complete when we poll them, in which
             // case this loop never awaits and starves the foreground thread.
             yield_now().await;
-            if let Some(loaded_buffer) = loaded.log_err() {
+            if let Some(loaded_buffer) = match loaded {
+                Err(error) if error.is::<BinaryFileError>() => None,
+                result => result.log_err(),
+            } {
                 cx.update(|window, cx| {
                     this.update(cx, |this, cx| {
                         if let Some(buffer_id) = this.register_buffer(

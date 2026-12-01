@@ -13,6 +13,17 @@ pub const FILE_ANALYSIS_BYTES: usize = 1024;
 
 const DECODING_BLOCK_BYTES: usize = 64 * 1024;
 
+#[derive(Debug)]
+pub struct BinaryFileError;
+
+impl std::fmt::Display for BinaryFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Binary files are not supported")
+    }
+}
+
+impl std::error::Error for BinaryFileError {}
+
 /// Text produced by [`decode_text`], with what is needed to write it back via [`encode_text`].
 pub struct DecodedText {
     /// The decoded UTF-8 text.
@@ -70,10 +81,7 @@ pub fn decode_text(bytes: Vec<u8>) -> Result<DecodedText> {
             has_bom: false,
         });
     }
-    anyhow::ensure!(
-        byte_content != ByteContent::Binary,
-        "Binary files cannot be decoded into text"
-    );
+    anyhow::ensure!(byte_content != ByteContent::Binary, BinaryFileError);
 
     match String::from_utf8(bytes) {
         Ok(text) if !text.contains('\x1b') => Ok(DecodedText {
@@ -617,9 +625,8 @@ mod tests {
             let mut bytes = header.to_vec();
             bytes.resize(FILE_ANALYSIS_BYTES, b'A');
             assert_eq!(analyze_byte_content(&bytes), ByteContent::Binary, "{label}");
-            assert_eq!(
-                decode_text(bytes).err().map(|error| error.to_string()),
-                Some(String::from("Binary files cannot be decoded into text")),
+            assert!(
+                decode_text(bytes).is_err_and(|error| error.is::<BinaryFileError>()),
                 "{label}"
             );
         }

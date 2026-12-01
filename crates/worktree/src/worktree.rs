@@ -7,7 +7,8 @@ use clock::ReplicaId;
 use collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use encoding_rs::Encoding;
 use file_content::{
-    ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
+    BinaryFileError, ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text,
+    read_byte_header,
 };
 use fs::{
     Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
@@ -7352,10 +7353,7 @@ pub async fn decode_file_text_to_rope(
     let (prefix, reached_eof) = read_byte_header(&mut *file)
         .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
     let (bom_encoding, byte_content) = decode_byte_header(&prefix);
-    anyhow::ensure!(
-        byte_content != ByteContent::Binary,
-        "Binary files are not supported"
-    );
+    anyhow::ensure!(byte_content != ByteContent::Binary, BinaryFileError);
 
     if bom_encoding.is_none()
         && byte_content == ByteContent::Unknown

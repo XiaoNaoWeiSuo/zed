@@ -155,6 +155,7 @@ pub use worktree::{
 };
 use worktree_store::{WorktreeStore, WorktreeStoreEvent};
 
+pub use file_content::BinaryFileError;
 pub use fs::*;
 pub use language::Location;
 #[cfg(any(test, feature = "test-support"))]
