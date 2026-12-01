@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+mod turn_history;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use agent::run_metrics::{AgentMetricsSnapshot, AgentRunMetrics, RequestPhase};
 use chrono::TimeZone as _;
@@ -7,26 +12,60 @@ use gpui::{
     point, px,
 };
 use language_model::{
-    LanguageModelProviderId, LanguageModelRegistry, ProviderUsage, ProviderUsageWindow,
+    LanguageModelProvider, LanguageModelRegistry, ProviderUsage, ProviderUsageWindow,
 };
 use ui::{Tooltip, prelude::*};
+use util::ResultExt;
 
 const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const TURN_TIMER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Compact agent throughput metrics and the active provider's usage limits.
 pub struct AgentUsageIndicator {
     window_id: WindowId,
     metrics: Entity<AgentRunMetrics>,
     usage: Option<ProviderUsage>,
-    usage_provider: Option<LanguageModelProviderId>,
-    usage_model: Option<String>,
+    usage_source: Option<UsageSource>,
     last_usage_fetch: Option<Instant>,
     fetch_task: Option<Task<()>>,
-    ring_hovered: bool,
-    pie_hovered: bool,
-    opencode_hovered: bool,
+    quota_source_revision: u64,
+    quota_hovered: bool,
     _metrics_subscription: Subscription,
     _refresh_task: Task<()>,
+    turn_timer_refresh_task: Option<Task<()>>,
+}
+
+struct UsageSource {
+    provider: Arc<dyn LanguageModelProvider>,
+    opencode_model: Option<String>,
+}
+
+impl UsageSource {
+    fn resolve(snapshot: &AgentMetricsSnapshot, cx: &App) -> Option<Self> {
+        let provider_id = snapshot.provider_id()?;
+        let provider = LanguageModelRegistry::read_global(cx).provider(&provider_id)?;
+        // OpenCode serves both Go and Zen under the same provider ID.
+        let opencode_model = if provider_id.0.as_ref() == "opencode" {
+            snapshot.model.clone()
+        } else {
+            None
+        };
+        Some(Self {
+            provider,
+            opencode_model,
+        })
+    }
+
+    fn is_opencode(&self) -> bool {
+        self.provider.id().0.as_ref() == "opencode"
+    }
+}
+
+impl PartialEq for UsageSource {
+    fn eq(&self, other: &Self) -> bool {
+        // Registration can replace a provider without changing its ID.
+        Arc::ptr_eq(&self.provider, &other.provider) && self.opencode_model == other.opencode_model
+    }
 }
 
 impl AgentUsageIndicator {
@@ -35,6 +74,7 @@ impl AgentUsageIndicator {
         let metrics = AgentRunMetrics::global(cx);
         let _metrics_subscription = cx.observe(&metrics, |this, _, cx| {
             this.refresh_usage(cx);
+            this.sync_turn_timer_refresh(cx);
             cx.notify();
         });
 
@@ -47,345 +87,206 @@ impl AgentUsageIndicator {
             }
         });
 
-        Self {
+        let mut indicator = Self {
             window_id,
             metrics,
             usage: None,
-            usage_provider: None,
-            usage_model: None,
+            usage_source: None,
             last_usage_fetch: None,
             fetch_task: None,
-            ring_hovered: false,
-            pie_hovered: false,
-            opencode_hovered: false,
+            quota_source_revision: 0,
+            quota_hovered: false,
             _metrics_subscription,
             _refresh_task,
+            turn_timer_refresh_task: None,
+        };
+        indicator.sync_turn_timer_refresh(cx);
+        indicator
+    }
+
+    fn sync_turn_timer_refresh(&mut self, cx: &mut Context<Self>) {
+        let running = self
+            .metrics
+            .read(cx)
+            .active_user_turn_timing(self.window_id)
+            .is_some_and(|timing| timing.started_at.is_some());
+        if !running {
+            self.turn_timer_refresh_task = None;
+        } else if self.turn_timer_refresh_task.is_none() {
+            self.turn_timer_refresh_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TURN_TIMER_REFRESH_INTERVAL).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
+    }
+
+    fn metric_tooltip(
+        &self,
+        metric: turn_history::Metric,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + use<> {
+        turn_history::tooltip(self.metrics.clone(), self.window_id, metric)
+    }
+
+    fn render_turn_timer(&self, cx: &App) -> Option<AnyElement> {
+        let timing = self
+            .metrics
+            .read(cx)
+            .active_user_turn_timing(self.window_id)?;
+        let elapsed = timing.elapsed(Instant::now())?;
+        Some(
+            div()
+                .id("agent-turn-timer")
+                .tooltip(self.metric_tooltip(turn_history::Metric::Duration))
+                .child(
+                    Label::new(format!("{:.1}s Turn", elapsed.as_secs_f64()))
+                        .size(LabelSize::XSmall),
+                )
+                .into_any_element(),
+        )
     }
 
     fn refresh_usage(&mut self, cx: &mut Context<Self>) {
-        let (running, provider_id, model) = {
-            let metrics = self.metrics.read(cx);
-            metrics
-                .active_snapshot(self.window_id)
-                .map(|snapshot| {
-                    (
-                        snapshot.running,
-                        snapshot.provider_id(),
-                        snapshot.model.clone(),
-                    )
-                })
-                .unwrap_or((false, None, None))
-        };
-        let Some(provider_id) = provider_id else {
-            return;
-        };
-
-        let provider_changed = self.usage_provider.as_ref() != Some(&provider_id);
-        // OpenCode reports Go and Zen through the same provider id, so the model tells them apart.
-        let model_changed = provider_id.0.as_ref() == "opencode" && self.usage_model != model;
-        // OpenCode's usage endpoint is cheap and its windows move with every request, so keep it
-        // fresh while idle instead of waiting for the next run or a provider switch.
-        let refresh_opencode_idle = provider_id.0.as_ref() == "opencode" && self.usage.is_some();
-        if !running && !provider_changed && !model_changed && !refresh_opencode_idle {
-            return;
-        }
-        let cache_is_fresh = !provider_changed
-            && !model_changed
-            && self
-                .last_usage_fetch
-                .is_some_and(|fetched| fetched.elapsed() < USAGE_REFRESH_INTERVAL);
-        if cache_is_fresh {
-            return;
-        }
-
-        let Some(provider) = LanguageModelRegistry::read_global(cx).provider(&provider_id) else {
-            return;
-        };
-        if provider_changed || model_changed {
+        let (running, source) = self
+            .metrics
+            .read(cx)
+            .active_snapshot(self.window_id)
+            .map(|snapshot| (snapshot.running, UsageSource::resolve(snapshot, cx)))
+            .unwrap_or_default();
+        let source_changed = self.usage_source != source;
+        if source_changed {
+            self.fetch_task = None;
             self.usage = None;
+            self.last_usage_fetch = None;
+            self.quota_source_revision += 1;
+            self.quota_hovered = false;
+            self.usage_source = source;
+            cx.notify();
         }
-        let usage_task = provider.usage(cx);
-        self.usage_provider = Some(provider_id);
-        self.usage_model = model;
+        let Some(source) = &self.usage_source else {
+            return;
+        };
+
+        // OpenCode's usage windows move with requests, so keep them fresh while idle.
+        if !running && !source_changed && !source.is_opencode() && self.usage.is_some() {
+            return;
+        }
+        if self
+            .fetch_task
+            .as_ref()
+            .is_some_and(|task| !task.is_ready())
+            || self
+                .last_usage_fetch
+                .is_some_and(|fetched| fetched.elapsed() < USAGE_REFRESH_INTERVAL)
+        {
+            return;
+        }
+
+        let usage_task = source.provider.usage(cx);
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let usage = usage_task.await;
             this.update(cx, |this, cx| {
-                let fetched = usage.is_some();
                 this.usage = usage;
-                if fetched {
-                    this.last_usage_fetch = Some(Instant::now());
-                } else {
-                    // Retry later instead of caching a transient failure.
-                    this.usage_provider = None;
-                    this.usage_model = None;
-                    this.last_usage_fetch = None;
-                }
+                this.last_usage_fetch = Some(Instant::now());
                 cx.notify();
             })
-            .ok();
+            .log_err();
         }));
     }
 
-    fn render_chatgpt_gauge(
+    fn render_quota_gauge(
         &self,
-        windows: &[language_model::ProviderUsageWindow],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let weekly = windows.iter().find(|window| window.label == "Weekly");
-        let five_hour = windows.iter().find(|window| window.label == "5h");
-        let weekly_remaining = weekly
-            .map(|window| (100.0 - window.used_percent).clamp(0.0, 100.0) / 100.0)
-            .unwrap_or(0.0);
-        let five_hour_remaining = five_hour
-            .map(|window| (100.0 - window.used_percent).clamp(0.0, 100.0) / 100.0)
-            .unwrap_or(0.0);
-        let weekly_reset =
-            weekly.and_then(|window| Self::semantic_reset_label(window.resets_at_unix, false));
-        let five_hour_reset =
-            five_hour.and_then(|window| Self::semantic_reset_label(window.resets_at_unix, true));
-        let weekly_tooltip = weekly.map(|window| {
-            format!(
-                "Weekly limit · {:.1}% remaining{}\n",
-                (100.0 - window.used_percent).max(0.0),
-                weekly_reset
-                    .as_deref()
-                    .map(|reset| format!("Resets {reset}"))
-                    .unwrap_or_default()
-            )
-        });
-        let five_hour_tooltip = five_hour.map(|window| {
-            format!(
-                "5-hour limit · {:.1}% remaining{}\n",
-                (100.0 - window.used_percent).max(0.0),
-                five_hour_reset
-                    .as_deref()
-                    .map(|reset| format!("Resets {reset}"))
-                    .unwrap_or_default()
-            )
-        });
-
-        let ring_hovered = self.ring_hovered;
-        let pie_hovered = self.pie_hovered;
-        let weekly_color = Self::limit_color(weekly_remaining);
-        let five_hour_color = Self::limit_color(five_hour_remaining);
-
-        let ring = canvas(
-            move |bounds, _, cx| {
-                let width = f32::from(bounds.size.width);
-                let base_stroke_width = 2.0;
-                let stroke_width = if ring_hovered { 2.8 } else { base_stroke_width };
-                let center = point(
-                    bounds.origin.x + px(width / 2.0),
-                    bounds.origin.y + px(width / 2.0),
-                );
-                // Leave room for the hover growth so the ring expands outward,
-                // keeping its inner edge fixed.
-                let base_radius = (width - 4.0) / 2.0;
-                let radius = base_radius + (stroke_width - base_stroke_width) / 2.0;
-                let track = arc_path(center, radius, stroke_width, 0.0, 360.0);
-                let progress = arc_path(
-                    center,
-                    radius,
-                    stroke_width,
-                    -90.0,
-                    360.0 * weekly_remaining,
-                );
-                (
-                    track,
-                    progress,
-                    cx.theme().colors().border.opacity(0.5),
-                    weekly_color.color(cx),
-                )
-            },
-            |_bounds, (track, progress, track_color, progress_color), window, _| {
-                if let Some(track) = track {
-                    window.paint_path(track, track_color);
-                }
-                if let Some(progress) = progress {
-                    window.paint_path(progress, progress_color);
-                }
-            },
-        )
-        .size(px(18.));
-
-        let mut gauge = div()
-            .id("chatgpt-weekly-gauge")
-            .relative()
-            .size(px(18.))
-            .child(
-                div()
-                    .id("chatgpt-ring-hover")
-                    .size_full()
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        this.ring_hovered = *hovered;
-                        cx.notify();
-                    }))
-                    .when_some(weekly_tooltip, |this, tooltip| {
-                        this.tooltip(Tooltip::text(tooltip))
-                    })
-                    .child(ring),
-            );
-
-        if five_hour.is_some() {
-            let pie = canvas(
-                move |bounds, _, cx| {
-                    let width = f32::from(bounds.size.width);
-                    let center = point(
-                        bounds.origin.x + px(width / 2.0),
-                        bounds.origin.y + px(width / 2.0),
-                    );
-                    let radius = width / 2.0;
-                    let background = pie_path(center, radius, 0.0, 360.0);
-                    let path = pie_path(center, radius, -90.0, 360.0 * five_hour_remaining);
-                    (
-                        background,
-                        path,
-                        cx.theme().colors().border.opacity(0.45),
-                        five_hour_color
-                            .color(cx)
-                            .opacity(if pie_hovered { 1.0 } else { 0.75 }),
-                    )
-                },
-                |_bounds, (background, path, background_color, color), window, _| {
-                    if let Some(background) = background {
-                        window.paint_path(background, background_color);
-                    }
-                    if let Some(path) = path {
-                        window.paint_path(path, color);
-                    }
-                },
-            )
-            .size(px(10.));
-
-            gauge = gauge.child(
-                div()
-                    .id("chatgpt-pie-hover")
-                    .absolute()
-                    .top(px(4.))
-                    .left(px(4.))
-                    .size(px(10.))
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        this.pie_hovered = *hovered;
-                        cx.notify();
-                    }))
-                    .when_some(five_hour_tooltip, |this, tooltip| {
-                        this.tooltip(Tooltip::text(tooltip))
-                    })
-                    .child(pie),
-            );
-        }
-
-        gauge.into_any_element()
-    }
-
-    fn render_opencode_gauge(
-        &self,
+        source: &UsageSource,
         windows: &[ProviderUsageWindow],
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let five_hour = windows.iter().find(|window| window.label == "5h");
-        let weekly = windows.iter().find(|window| window.label == "Weekly");
-        let monthly = windows.iter().find(|window| window.label == "Monthly");
-        let five_hour_remaining = Self::remaining_fraction(five_hour);
-        let weekly_remaining = Self::remaining_fraction(weekly);
-        let monthly_remaining = Self::remaining_fraction(monthly);
-
-        let mut tooltip = String::from("OpenCode Go");
-        for (label, window) in [("5h", five_hour), ("Weekly", weekly), ("Monthly", monthly)] {
-            tooltip.push('\n');
-            let Some(window) = window else {
-                tooltip.push_str(&format!("{label} · unavailable"));
+    ) -> Option<AnyElement> {
+        let mut tooltip = if source.is_opencode() {
+            "OpenCode Go".to_string()
+        } else {
+            source.provider.name().0.to_string()
+        };
+        let mut remaining_fractions = Vec::new();
+        for window in windows.iter().rev() {
+            if !window.used_percent.is_finite() {
                 continue;
-            };
-            tooltip.push_str(&format!(
-                "{label} · {:.1}% remaining",
-                (100.0 - window.used_percent).max(0.0)
-            ));
-            if let Some(reset) = Self::reset_label(window.resets_at_unix) {
-                tooltip.push('\n');
-                tooltip.push_str(&reset);
             }
+            let remaining = (100.0 - window.used_percent.clamp(0.0, 100.0)) / 100.0;
+            let label = match window.label.as_str() {
+                "5h" => "5-hour limit",
+                "Weekly" => "Weekly limit",
+                "Monthly" => "Monthly limit",
+                label => label,
+            };
+            tooltip.push_str(&format!("\n{label} · {:.1}% remaining", remaining * 100.0));
+            if let Some(reset) = Self::reset_label(window.resets_at_unix) {
+                tooltip.push_str(&format!(" · {reset}"));
+            }
+            remaining_fractions.push(remaining);
+        }
+        if remaining_fractions.is_empty() {
+            return None;
         }
 
-        let hovered = self.opencode_hovered;
-        let monthly_color = Self::limit_color(monthly_remaining);
-        let weekly_color = Self::limit_color(weekly_remaining);
-        let five_hour_color = Self::limit_color(five_hour_remaining);
-
+        let hovered = self.quota_hovered;
         let gauge = canvas(
             move |bounds, _, cx| {
-                let width = f32::from(bounds.size.width);
                 let center = point(
-                    bounds.origin.x + px(width / 2.0),
-                    bounds.origin.y + px(width / 2.0),
+                    bounds.origin.x + bounds.size.width * 0.5,
+                    bounds.origin.y + bounds.size.height * 0.5,
                 );
-                let ring_stroke_width = if hovered { 1.9 } else { 1.5 };
-                let outer_radius = (width - 4.0) / 2.0;
-                let middle_radius = (outer_radius - 3.0).max(ring_stroke_width / 2.0);
-                let pie_radius = 3.0;
+                let outer_radius = 8.0;
+                let spacing = 6.0 / remaining_fractions.len().saturating_sub(1).max(2) as f32;
+                let stroke_width = (spacing * if hovered { 0.7 } else { 0.5 }).min(2.0);
                 let track_color = cx.theme().colors().border.opacity(0.5);
-                let pie_track_color = cx.theme().colors().border.opacity(0.45);
-
-                let paths = [
-                    arc_path(center, outer_radius, ring_stroke_width, 0.0, 360.0),
-                    arc_path(
-                        center,
-                        outer_radius,
-                        ring_stroke_width,
-                        -90.0,
-                        360.0 * monthly_remaining,
-                    ),
-                    arc_path(center, middle_radius, ring_stroke_width, 0.0, 360.0),
-                    arc_path(
-                        center,
-                        middle_radius,
-                        ring_stroke_width,
-                        -90.0,
-                        360.0 * weekly_remaining,
-                    ),
-                    pie_path(center, pie_radius, 0.0, 360.0),
-                    pie_path(center, pie_radius, -90.0, 360.0 * five_hour_remaining),
-                ];
-                let colors = [
-                    track_color,
-                    monthly_color.color(cx),
-                    track_color,
-                    weekly_color.color(cx),
-                    pie_track_color,
-                    five_hour_color
-                        .color(cx)
-                        .opacity(if hovered { 1.0 } else { 0.75 }),
-                ];
-                (paths, colors)
+                remaining_fractions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &remaining)| {
+                        let radius = outer_radius - index as f32 * spacing;
+                        let track = arc_path(center, radius, stroke_width, 0.0, 360.0);
+                        let progress = if remaining > 0.0 {
+                            arc_path(center, radius, stroke_width, -90.0, 360.0 * remaining)
+                        } else {
+                            None
+                        };
+                        (
+                            track,
+                            progress,
+                            track_color,
+                            Self::limit_color(remaining).color(cx),
+                        )
+                    })
+                    .collect::<Vec<_>>()
             },
-            |_bounds, (paths, colors), window, _| {
-                for (path, color) in paths.into_iter().zip(colors) {
-                    if let Some(path) = path {
-                        window.paint_path(path, color);
+            |_bounds, rings, window, _| {
+                for (track, progress, track_color, progress_color) in rings {
+                    if let Some(track) = track {
+                        window.paint_path(track, track_color);
+                    }
+                    if let Some(progress) = progress {
+                        window.paint_path(progress, progress_color);
                     }
                 }
             },
         )
         .size(px(20.));
 
-        div()
-            .id("opencode-gauge")
-            .relative()
-            .size(px(20.))
-            .on_hover(cx.listener(|this, hovered, _, cx| {
-                this.opencode_hovered = *hovered;
-                cx.notify();
-            }))
-            .tooltip(Tooltip::text(tooltip))
-            .child(gauge)
-            .into_any_element()
-    }
-
-    fn remaining_fraction(window: Option<&ProviderUsageWindow>) -> f32 {
-        window
-            .map(|window| (100.0 - window.used_percent).clamp(0.0, 100.0) / 100.0)
-            .unwrap_or(0.0)
+        Some(
+            div()
+                // GPUI retains active tooltip state under the element ID.
+                .id(("provider-quota-gauge", self.quota_source_revision))
+                .size(px(20.))
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    this.quota_hovered = *hovered;
+                    cx.notify();
+                }))
+                .tooltip(Tooltip::text(tooltip))
+                .child(gauge)
+                .into_any_element(),
+        )
     }
 
     fn limit_color(remaining: f32) -> Color {
@@ -398,40 +299,6 @@ impl AgentUsageIndicator {
         }
     }
 
-    fn semantic_reset_label(resets_at_unix: Option<i64>, relative_days: bool) -> Option<String> {
-        use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _};
-        let reset = Local.timestamp_opt(resets_at_unix?, 0).single()?;
-        let period = match reset.hour() {
-            0..=5 => "Morning",
-            6..=11 => "AM.",
-            12..=17 => "PM.",
-            _ => "Night",
-        };
-        if relative_days {
-            let today = Local::now().date_naive();
-            let days = (reset.date_naive() - today).num_days();
-            let day = match days {
-                0 => "Today".to_string(),
-                1 => "Tomorrow".to_string(),
-                2 => "After tomorrow".to_string(),
-                _ => format!("{}月{}日", reset.month(), reset.day()),
-            };
-            Some(format!(
-                "{day}{period} {:02}:{:02}",
-                reset.hour(),
-                reset.minute()
-            ))
-        } else {
-            Some(format!(
-                "{}月{}日 {:02}:{:02}",
-                reset.month(),
-                reset.day(),
-                reset.hour(),
-                reset.minute()
-            ))
-        }
-    }
-
     fn reset_label(resets_at_unix: Option<i64>) -> Option<String> {
         let timestamp = resets_at_unix?;
         let reset = chrono::Local.timestamp_opt(timestamp, 0).single()?;
@@ -441,17 +308,19 @@ impl AgentUsageIndicator {
 
 impl Render for AgentUsageIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let turn_timer = self.render_turn_timer(cx);
         let Some(snapshot) = self
             .metrics
             .read(cx)
             .active_snapshot(self.window_id)
+            .filter(|snapshot| snapshot.running || snapshot.model.is_some())
             .cloned()
         else {
-            return div().into_any_element();
+            return match turn_timer {
+                Some(timer) => h_flex().pr_1().child(timer).into_any_element(),
+                None => div().into_any_element(),
+            };
         };
-        if !snapshot.running && snapshot.model.is_none() {
-            return div().into_any_element();
-        }
         let cache_hit_rate = snapshot.cache_hit_rate;
         let tokens_per_second = snapshot.tokens_per_second;
         let time_to_first_token = snapshot.time_to_first_token();
@@ -463,8 +332,10 @@ impl Render for AgentUsageIndicator {
         let mut children: Vec<AnyElement> = Vec::new();
         if let Some(cache_hit_rate) = cache_hit_rate {
             children.push(
-                Label::new(format!("Cache {:.1}%", cache_hit_rate * 100.0))
-                    .size(LabelSize::XSmall)
+                div()
+                    .id("agent-cache-hit-rate")
+                    .tooltip(self.metric_tooltip(turn_history::Metric::Cache))
+                    .child(Label::new(format!("Cache {:.1}%", cache_hit_rate * 100.0)).size(LabelSize::XSmall))
                     .into_any_element(),
             );
         }
@@ -472,9 +343,7 @@ impl Render for AgentUsageIndicator {
             children.push(
                 div()
                     .id("tokens-per-second")
-                    .tooltip(Tooltip::text(
-                        "Output tokens per second for the current or most recent model completion, measured after the first token. Excludes time to first token; includes reasoning tokens.",
-                    ))
+                    .tooltip(self.metric_tooltip(turn_history::Metric::Decode))
                     .child(Label::new(format!("{tokens_per_second:.0} tok/s")).size(LabelSize::XSmall))
                     .into_any_element(),
             );
@@ -500,7 +369,7 @@ impl Render for AgentUsageIndicator {
             children.push(
                 div()
                     .id("agent-time-to-first-text")
-                    .tooltip(Tooltip::text(latency_tooltip(&snapshot)))
+                    .tooltip(self.metric_tooltip(turn_history::Metric::Ttft))
                     .child(
                         Label::new(format!("{:.2}s TTFT", time_to_first_token.as_secs_f32()))
                             .size(LabelSize::XSmall),
@@ -509,7 +378,11 @@ impl Render for AgentUsageIndicator {
             );
         }
 
-        if let Some(usage) = &self.usage {
+        children.extend(turn_timer);
+
+        if let (Some(usage), Some(source)) = (&self.usage, &self.usage_source)
+            && UsageSource::resolve(&snapshot, cx).as_ref() == Some(source)
+        {
             if let Some(balance) = &usage.balance {
                 children.push(
                     Label::new(balance.clone())
@@ -517,37 +390,7 @@ impl Render for AgentUsageIndicator {
                         .into_any_element(),
                 );
             }
-            if snapshot.provider.as_deref() == Some("opencode")
-                && usage.windows.iter().any(|window| window.label == "Monthly")
-            {
-                children.push(self.render_opencode_gauge(&usage.windows, cx));
-            } else if snapshot.provider.as_deref() == Some("openai-subscribed")
-                && usage
-                    .windows
-                    .iter()
-                    .any(|window| window.label == "5h" || window.label == "Weekly")
-            {
-                children.push(self.render_chatgpt_gauge(&usage.windows, cx));
-            } else {
-                for (index, window) in usage.windows.iter().enumerate() {
-                    let remaining = (100.0 - window.used_percent).max(0.0);
-                    let reset = Self::reset_label(window.resets_at_unix);
-                    let label = Label::new(format!("{} {:.0}%", window.label, remaining))
-                        .size(LabelSize::XSmall)
-                        .color(if remaining <= 10.0 {
-                            Color::Error
-                        } else if remaining <= 25.0 {
-                            Color::Warning
-                        } else {
-                            Color::Muted
-                        });
-                    let element = div().id(("usage-window", index)).child(label);
-                    children.push(match reset {
-                        Some(reset) => element.tooltip(Tooltip::text(reset)).into_any_element(),
-                        None => element.into_any_element(),
-                    });
-                }
-            }
+            children.extend(self.render_quota_gauge(source, &usage.windows, cx));
         }
 
         h_flex()
@@ -614,23 +457,6 @@ fn arc_path(
         let angle = start_degrees + sweep_degrees * step as f32 / steps as f32;
         builder.line_to(angle_point(center, radius, angle));
     }
-    builder.build().ok()
-}
-
-fn pie_path(
-    center: gpui::Point<Pixels>,
-    radius: f32,
-    start_degrees: f32,
-    sweep_degrees: f32,
-) -> Option<gpui::Path<Pixels>> {
-    let mut builder = PathBuilder::fill();
-    builder.move_to(center);
-    let steps = ((sweep_degrees.abs() / 4.0).ceil() as usize).max(1);
-    for step in 0..=steps {
-        let angle = start_degrees + sweep_degrees * step as f32 / steps as f32;
-        builder.line_to(angle_point(center, radius, angle));
-    }
-    builder.close();
     builder.build().ok()
 }
 
