@@ -449,7 +449,7 @@ fn arc_path(
     stroke_width: f32,
     start_degrees: f32,
     sweep_degrees: f32,
-) -> Option<gpui::Path<Pixels>> {
+) -> Option<gpui::Path> {
     let mut builder = PathBuilder::stroke(px(stroke_width));
     let steps = ((sweep_degrees.abs() / 4.0).ceil() as usize).max(1);
     builder.move_to(angle_point(center, radius, start_degrees));
