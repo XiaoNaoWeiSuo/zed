@@ -291,16 +291,11 @@ archives.
 For local or custom harness usage, you can build and invoke the Rust binary
 directly.
 
-Build for the current platform:
+Build for the current platform. For manual Harbor or Pier runs, build on an
+x86_64 Linux host compatible with the target environment.
 
 ```sh
 cargo build --release -p eval_cli
-```
-
-Build the Linux binary used by Harbor/Pier sandboxes:
-
-```sh
-crates/eval_cli/script/build-linux
 ```
 
 Run directly:
@@ -334,15 +329,15 @@ orchestrator:
 - `zed_eval.agent:ZedAgent` for Harbor
 - `zed_eval.pier_agent:ZedPierAgent` for Pier
 
-For manual Harbor experiments with a locally built Linux binary:
+For manual Harbor experiments on a compatible x86_64 Linux host:
 
 ```sh
 pip install -e crates/eval_cli/zed_eval/
-crates/eval_cli/script/build-linux
+cargo build --release -p eval_cli
 
 harbor run -d "swebench_verified@latest" \
   --agent-import-path zed_eval.agent:ZedAgent \
-  --ae binary_path=target/eval-cli \
+  --ae binary_path=target/release/eval-cli \
   --ae EVAL_CLI_TIMEOUT=600 \
   -m anthropic/claude-sonnet-4-6
 ```

@@ -24,19 +24,10 @@ cargo build --release -p eval_cli
 
 ### Linux x86_64, for Harbor/Pier sandboxes
 
-Harbor and Pier containers run Linux x86_64. From the repository root, use the
-Docker-based build script:
-
-```sh
-crates/eval_cli/script/build-linux
-```
-
-This produces `target/eval-cli`, an x86_64 Linux ELF binary. You can also
-specify a custom output path:
-
-```sh
-crates/eval_cli/script/build-linux --output ~/bin/eval-cli-linux
-```
+Harbor and Pier containers run Linux x86_64. For orchestrated runs, use
+[`zed-eval`](zed_eval/README.md). For manual runs, build on an x86_64 Linux host
+compatible with the target environment using `cargo build --release -p eval_cli`.
+The binary is at `target/release/eval-cli` by default.
 
 ## Standalone usage
 
