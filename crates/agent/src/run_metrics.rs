@@ -81,7 +81,6 @@ impl TurnLatency {
     pub(crate) fn begin_request(&mut self, now: Instant) {
         self.request_started_at = Some(now);
         self.request_first_text_ms = None;
-        self.latest_request_first_text_ms = None;
         self.request_attempts = self.request_attempts.saturating_add(1);
         if self.preparation_ms.is_none() {
             self.preparation_ms = self.elapsed_ms(now);
@@ -498,6 +497,25 @@ mod tests {
         assert_eq!(snapshot.time_to_first_token_ms, Some(200));
         assert_eq!(snapshot.request_attempts, 3);
         assert_eq!(snapshot.phase, Some(RequestPhase::Streaming));
+    }
+
+    #[test]
+    fn latest_request_ttft_survives_the_next_request_start() {
+        let start = Instant::now();
+        let mut latency = TurnLatency::default();
+        let mut snapshot = AgentMetricsSnapshot::default();
+        latency.start(start);
+        latency.begin_request(start + Duration::from_millis(100));
+        latency.note_text(start + Duration::from_millis(250));
+        assert!(latency.finish_request().is_some());
+
+        latency.begin_request(start + Duration::from_millis(500));
+        latency.populate(&mut snapshot);
+        assert_eq!(snapshot.time_to_first_token_ms, Some(150));
+
+        latency.note_text(start + Duration::from_millis(800));
+        latency.populate(&mut snapshot);
+        assert_eq!(snapshot.time_to_first_token_ms, Some(300));
     }
 
     #[test]

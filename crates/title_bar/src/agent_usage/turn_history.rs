@@ -1,5 +1,6 @@
 use agent::run_metrics::{AgentRequestSample, AgentRunMetrics};
 use gpui::{Bounds, Entity, PathBuilder, Subscription, WindowId, canvas, fill, point, size};
+use std::time::Instant;
 use ui::{Tooltip, prelude::*};
 
 pub(super) fn tooltip(
@@ -29,7 +30,7 @@ impl Render for MetricHistory {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = self.metrics.read(cx);
         let metric = self.metric;
-        let (values, unit): (Vec<Option<f64>>, &str) = match metric {
+        let (mut values, unit): (Vec<Option<f64>>, &str) = match metric {
             Metric::Duration => (
                 metrics
                     .active_turn_history(self.window_id)
@@ -49,6 +50,34 @@ impl Render for MetricHistory {
                 "request",
             ),
         };
+        let latest_value = values.iter().rev().find_map(|value| *value);
+        match metric {
+            Metric::Ttft => {
+                let current = metrics
+                    .active_snapshot(self.window_id)
+                    .and_then(|snapshot| snapshot.time_to_first_token_ms)
+                    .map(|time| time as f64);
+                if current.is_some() && current != latest_value {
+                    values.push(current);
+                }
+            }
+            Metric::Duration => {
+                if let Some(current) = metrics
+                    .active_user_turn_timing(self.window_id)
+                    .and_then(|timing| timing.started_at)
+                    .map(|started_at| {
+                        Instant::now()
+                            .saturating_duration_since(started_at)
+                            .as_secs_f64()
+                            * 1_000.
+                    })
+                    && latest_value.is_none_or(|latest| (latest - current).abs() > 1.0)
+                {
+                    values.push(Some(current));
+                }
+            }
+            Metric::Cache | Metric::Decode => {}
+        }
         let count = values.len();
         let slots = count.clamp(10, 100);
         let count_label = if count == 1 {
