@@ -2117,6 +2117,14 @@ struct RemSizeScope {
     child: AnyElement,
 }
 
+impl IntoElement for RemSizeScope {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 impl Element for RemSizeScope {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -2177,6 +2185,14 @@ struct RandomizedMeasuredLeaf {
     height: f32,
     color: Hsla,
     keyed: bool,
+}
+
+impl IntoElement for RandomizedMeasuredLeaf {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
 }
 
 impl Element for RandomizedMeasuredLeaf {
