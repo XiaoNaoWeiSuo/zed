@@ -312,15 +312,12 @@ pub fn into_open_ai_response(
     let mut replayed_reasoning_item_indexes = HashMap::default();
     let mut tool_use_kinds_by_id = HashMap::default();
     let mut system_instructions = Vec::new();
+    let mut in_initial_system_prompt = true;
     for (index, message) in messages.into_iter().enumerate() {
-        // System messages go to the top-level `instructions` field rather
-        // than the input item list. `instructions` is applied per request
-        // (the Responses API documents it as a system message inserted into
-        // the model's context), so the current system prompt survives when
-        // replaying provider compaction state replaces the accumulated input
-        // items below. This also matches the Codex backend, which rejects
-        // system-role input items outright.
-        if message.role == Role::System {
+        // Collect the initial prompt separately so a compaction window cannot
+        // discard it. Later instructions must retain their position; developer-role
+        // items also work on Codex, which rejects system-role input items.
+        if message.role == Role::System && in_initial_system_prompt {
             for content in message.content {
                 if let MessageContent::Text(text) = content
                     && !text.trim().is_empty()
@@ -329,6 +326,9 @@ pub fn into_open_ai_response(
                 }
             }
             continue;
+        }
+        if !message.contents_empty() {
+            in_initial_system_prompt = false;
         }
         append_message_to_response_items(
             message,
@@ -401,21 +401,19 @@ pub fn into_open_ai_response(
         Vec::new()
     };
 
-    let window_has_instructions = provider_items.iter().any(|item| {
-        item.get("role")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|role| matches!(role, "developer" | "system"))
-    });
     let mut input = crate::responses::ResponseInput::new(provider_items, input_items);
-    let mut instructions =
-        (!system_instructions.is_empty()).then(|| system_instructions.join("\n\n"));
-    // The current instructions must follow any developer messages retained
-    // by native compaction, whose canonical window is replayed verbatim.
-    if !window_has_instructions
-        && uses_cacheable_developer_instructions(model_id)
-        && let Some(instructions) = instructions.take()
-    {
-        input.set_developer_instructions(instructions);
+    let mut instructions = None;
+    if !system_instructions.is_empty() {
+        let system_prompt = system_instructions.join("\n\n");
+        if uses_cacheable_developer_instructions(model_id) {
+            // Starting with GPT-6.2, OpenAI appends top-level `instructions`
+            // after `input`, outside the cacheable prefix. Send the prompt as a
+            // leading developer item so it precedes any replayed compaction
+            // window and stays inside the cached prefix.
+            input.set_developer_instructions(system_prompt);
+        } else {
+            instructions = Some(system_prompt);
+        }
     }
 
     Ok(ResponseRequest {
@@ -732,7 +730,7 @@ fn flush_response_parts(
         role: match role {
             Role::User => crate::Role::User,
             Role::Assistant => crate::Role::Assistant,
-            Role::System => crate::Role::System,
+            Role::System => crate::Role::Developer,
         },
         content: parts.clone(),
         phase: match role {
@@ -4676,7 +4674,7 @@ mod tests {
     }
 
     #[test]
-    fn into_open_ai_response_hoists_system_messages_into_instructions() {
+    fn into_open_ai_response_keeps_system_updates_as_developer_items() {
         let request = LanguageModelRequest {
             messages: vec![
                 LanguageModelRequestMessage {
@@ -4715,12 +4713,26 @@ mod tests {
         let modern = serde_json::to_value(&modern_response).expect("serialize modern payload");
         assert!(modern.get("instructions").is_none());
         assert_eq!(
-            modern["input"][0],
-            json!({
-                "type": "message",
-                "role": "developer",
-                "content": [{ "type": "input_text", "text": "You are a coding assistant.\n\nPrefer terse answers." }]
-            })
+            modern["input"],
+            json!([
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "You are a coding assistant." }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "Hello." }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "Prefer terse answers." }]
+                }
+            ])
         );
 
         let response = into_open_ai_response(
@@ -4738,7 +4750,7 @@ mod tests {
         let serialized = serde_json::to_value(&response).unwrap();
         assert_eq!(
             serialized["instructions"],
-            json!("You are a coding assistant.\n\nPrefer terse answers.")
+            json!("You are a coding assistant.")
         );
         assert_eq!(
             serialized["input"],
@@ -4749,6 +4761,11 @@ mod tests {
                     "content": [
                         { "type": "input_text", "text": "Hello." }
                     ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "Prefer terse answers." }]
                 }
             ])
         );
@@ -4877,10 +4894,16 @@ mod tests {
             &OPEN_AI_PROVIDER_ID,
         )?;
         let serialized = serde_json::to_value(&response)?;
-        assert_eq!(serialized["instructions"], "Current instructions.");
+        assert!(serialized.get("instructions").is_none());
+        let mut expected_input = vec![json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": "Current instructions." }]
+        })];
+        expected_input.extend(retained_items);
         assert_eq!(
             serialized["input"],
-            serde_json::Value::Array(retained_items)
+            serde_json::Value::Array(expected_input)
         );
         Ok(())
     }
