@@ -4707,7 +4707,6 @@ impl ThreadView {
                     .border_1()
                     .border_b_0()
                     .border_color(cx.theme().colors().border)
-                    .rounded_t_md()
                     .when(opaque_window, |this| {
                         this.shadow(vec![
                             gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
@@ -5848,7 +5847,6 @@ impl ThreadView {
                     .gap_1p5()
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .rounded_sm()
                     .child(header)
                     .when_some(details, |this, (summary, error)| {
                         this.border_color(self.tool_card_border_color(cx))
@@ -7140,7 +7138,6 @@ impl ThreadView {
                                     .debug_selector(|| "checkpoint-evidence-output".to_string())
                                     .max_h_40()
                                     .overflow_y_scroll()
-                                    .rounded_md()
                                     .border_1()
                                     .border_color(cx.theme().colors().border)
                                     .p_2()
@@ -10861,7 +10858,6 @@ impl ThreadView {
         let colors = cx.theme().colors();
         v_flex()
             .min_w_0()
-            .rounded_md()
             .bg(colors.editor_background)
             .border_1()
             .border_color(colors.border)
@@ -11632,7 +11628,6 @@ impl ThreadView {
                 .border_t_1()
                 .when(tool_failed || command_failed, |card| card.border_dashed())
                 .border_color(border_color)
-                .rounded_b_md()
                 .text_ui_sm(cx)
                 .h_full()
                 .child(
@@ -11652,7 +11647,6 @@ impl ThreadView {
                     .border_1()
                     .when(tool_failed || command_failed, |card| card.border_dashed())
                     .border_color(border_color)
-                    .rounded_md()
             })
             .overflow_hidden()
             .map(|this| {
@@ -13639,7 +13633,6 @@ impl ThreadView {
         v_flex()
             .p_3()
             .gap_1()
-            .rounded_b_md()
             .bg(cx.theme().colors().editor_background)
             .child(bar(0, "w_4_5"))
             .child(bar(1, "w_1_4"))
@@ -14610,7 +14603,6 @@ impl ThreadView {
 
         v_flex()
             .w_full()
-            .rounded_md()
             .border_1()
             .when(has_no_title_or_canceled, |this| this.border_dashed())
             .border_color(self.tool_card_border_color(cx))
@@ -14633,7 +14625,6 @@ impl ThreadView {
                             .size_full()
                             .gap_2()
                             .justify_between()
-                            .rounded_sm()
                             .overflow_hidden()
                             .child(
                                 h_flex()

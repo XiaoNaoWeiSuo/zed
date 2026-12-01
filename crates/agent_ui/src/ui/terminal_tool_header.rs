@@ -141,7 +141,6 @@ impl RenderOnce for TerminalToolHeader {
             .flex_none()
             .gap_1()
             .justify_between()
-            .rounded_t_md()
             .child(
                 div().w_full().min_w_0().overflow_hidden().child(
                     Label::new(working_dir)
