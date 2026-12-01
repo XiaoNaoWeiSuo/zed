@@ -215,47 +215,43 @@ impl ContextServerConfiguration {
         registry: Entity<ContextServerDescriptorRegistry>,
         worktree_store: Entity<WorktreeStore>,
         cx: &AsyncApp,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>> {
         const EXTENSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-        match settings {
+        Ok(Some(match settings {
             ContextServerSettings::Stdio {
                 enabled: _,
                 command,
                 remote,
-            } => Some(ContextServerConfiguration::Custom {
+            } => ContextServerConfiguration::Custom {
                 command,
                 remote,
                 launcher: None,
-            }),
+            },
             ContextServerSettings::Extension {
                 enabled: _,
                 settings,
                 remote,
             } => {
-                let descriptor =
-                    cx.update(|cx| registry.read(cx).context_server_descriptor(&id.0))?;
+                let Some(descriptor) =
+                    cx.update(|cx| registry.read(cx).context_server_descriptor(&id.0))
+                else {
+                    return Ok(None);
+                };
 
                 let command_future = descriptor.command(worktree_store, cx);
                 let timeout_future = cx.background_executor().timer(EXTENSION_COMMAND_TIMEOUT);
 
                 match futures::future::select(command_future, timeout_future).await {
-                    Either::Left((Ok(command), _)) => Some(ContextServerConfiguration::Extension {
-                        command,
+                    Either::Left((command, _)) => ContextServerConfiguration::Extension {
+                        command: command?,
                         settings,
                         remote,
-                    }),
-                    Either::Left((Err(e), _)) => {
-                        log::error!(
-                            "Failed to create context server configuration from settings: {e:#}"
-                        );
-                        None
-                    }
+                    },
                     Either::Right(_) => {
-                        log::error!(
+                        anyhow::bail!(
                             "Timed out resolving command for extension context server {id}"
                         );
-                        None
                     }
                 }
             }
@@ -266,15 +262,15 @@ impl ContextServerConfiguration {
                 timeout,
                 oauth,
             } => {
-                let url = url::Url::parse(&url).log_err()?;
-                Some(ContextServerConfiguration::Http {
+                let url = url::Url::parse(&url)?;
+                ContextServerConfiguration::Http {
                     url,
                     headers: auth,
                     timeout,
                     oauth,
-                })
+                }
             }
-        }
+        }))
     }
 }
 
@@ -302,6 +298,7 @@ pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
     servers: HashMap<ContextServerId, ContextServerState>,
+    configuration_errors: HashMap<ContextServerId, Arc<str>>,
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
     project: Option<WeakEntity<Project>>,
@@ -541,6 +538,7 @@ impl ContextServerStore {
             needs_server_update: false,
             ai_disabled,
             servers: HashMap::default(),
+            configuration_errors: HashMap::default(),
             server_ids: Default::default(),
             update_servers_task: None,
             context_server_factory,
@@ -565,7 +563,10 @@ impl ContextServerStore {
     }
 
     pub fn status_for_server(&self, id: &ContextServerId) -> Option<ContextServerStatus> {
-        self.servers.get(id).map(ContextServerStatus::from_state)
+        self.configuration_errors
+            .get(id)
+            .map(|error| ContextServerStatus::Error(error.clone()))
+            .or_else(|| self.servers.get(id).map(ContextServerStatus::from_state))
     }
 
     pub fn configuration_for_server(
@@ -698,8 +699,8 @@ impl ContextServerStore {
                 worktree_store,
                 cx,
             )
-            .await
-            .context("Failed to create context server configuration")?;
+            .await?
+            .context("No context server configuration is available")?;
 
             this.update(cx, |this, cx| {
                 this.run_server(server, Arc::new(configuration), cx)
@@ -1160,7 +1161,8 @@ impl ContextServerStore {
             &cx,
         )
         .await
-        .with_context(|| format!("failed to build configuration for `{}`", server_id))?;
+        .with_context(|| format!("failed to build configuration for `{server_id}`"))?
+        .with_context(|| format!("no configuration available for `{server_id}`"))?;
 
         let command = configuration
             .command()
@@ -1826,22 +1828,31 @@ impl ContextServerStore {
                 .into_iter()
                 .partition(|(_, entry)| entry.settings.enabled());
 
-        let configured_servers =
-            join_all(enabled_servers.into_iter().map(|(id, settings_entry)| {
-                let id = ContextServerId(id);
-                ContextServerConfiguration::from_settings(
-                    settings_entry.settings,
-                    id.clone(),
-                    registry.clone(),
-                    worktree_store.clone(),
-                    cx,
-                )
-                .map(move |config| (id, config))
-            }))
-            .await
-            .into_iter()
-            .filter_map(|(id, config)| config.map(|config| (id, config)))
-            .collect::<HashMap<_, _>>();
+        let resolved_servers = join_all(enabled_servers.into_iter().map(|(id, settings_entry)| {
+            let id = ContextServerId(id);
+            ContextServerConfiguration::from_settings(
+                settings_entry.settings,
+                id.clone(),
+                registry.clone(),
+                worktree_store.clone(),
+                cx,
+            )
+            .map(move |config| (id, config))
+        }))
+        .await;
+        let mut configured_servers = HashMap::default();
+        let mut configuration_errors = HashMap::<_, Arc<str>>::default();
+        for (id, result) in resolved_servers {
+            match result {
+                Ok(Some(configuration)) => {
+                    configured_servers.insert(id, configuration);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    configuration_errors.insert(id, format!("{error:#}").into());
+                }
+            }
+        }
 
         let mut servers_to_start = Vec::new();
         let mut servers_to_remove = HashSet::default();
@@ -1900,6 +1911,33 @@ impl ContextServerStore {
             }
             anyhow::Ok(())
         })??;
+
+        this.update(cx, |this, cx| {
+            if this.configuration_errors != configuration_errors {
+                let previous_errors =
+                    std::mem::replace(&mut this.configuration_errors, configuration_errors);
+                for (id, error) in &this.configuration_errors {
+                    if previous_errors.get(id) != Some(error) {
+                        log::warn!("{id} context server configuration failed: {error}");
+                        cx.emit(ServerStatusChangedEvent {
+                            server_id: id.clone(),
+                            status: ContextServerStatus::Error(error.clone()),
+                        });
+                    }
+                }
+                for id in previous_errors.into_keys() {
+                    if !this.configuration_errors.contains_key(&id) {
+                        cx.emit(ServerStatusChangedEvent {
+                            status: this
+                                .status_for_server(&id)
+                                .unwrap_or(ContextServerStatus::Stopped),
+                            server_id: id,
+                        });
+                    }
+                }
+                cx.notify();
+            }
+        })?;
 
         for (id, config, working_directory) in servers_to_start {
             match Self::create_context_server(this.clone(), id.clone(), config, cx).await {

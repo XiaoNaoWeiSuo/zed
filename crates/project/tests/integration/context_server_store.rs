@@ -262,6 +262,49 @@ async fn test_context_server_concurrent_starts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_context_server_reports_configuration_error(cx: &mut TestAppContext) {
+    let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
+    let server_id = ContextServerId("misconfigured-extension".into());
+    let store = project.read_with(cx, |project, _| project.context_server_store());
+    let registry = store.read_with(cx, |store, _| store.registry().clone());
+    registry.update(cx, |registry, cx| {
+        registry.register_context_server_descriptor(
+            server_id.0.clone(),
+            Arc::new(FakeContextServerDescriptor {
+                path: PathBuf::new(),
+                command_error: Some("missing required setting"),
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| {
+        assert_eq!(
+            store.status_for_server(&server_id),
+            Some(ContextServerStatus::Error(
+                "missing required setting".into()
+            ))
+        );
+    });
+
+    set_context_server_configuration(
+        vec![(
+            server_id.0.clone(),
+            settings::ContextServerSettingsContent::Extension {
+                enabled: false,
+                remote: false,
+                settings: json!({}),
+            },
+        )],
+        cx,
+    );
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| {
+        assert_eq!(store.status_for_server(&server_id), None);
+    });
+}
+
+#[gpui::test]
 async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
     const SERVER_1_ID: &str = "mcp-1";
     const SERVER_2_ID: &str = "mcp-2";
@@ -1979,11 +2022,15 @@ async fn setup_context_server_test(
 
 struct FakeContextServerDescriptor {
     path: PathBuf,
+    command_error: Option<&'static str>,
 }
 
 impl FakeContextServerDescriptor {
     fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            command_error: None,
+        }
     }
 }
 
@@ -1993,6 +2040,9 @@ impl ContextServerDescriptor for FakeContextServerDescriptor {
         _worktree_store: Entity<WorktreeStore>,
         _cx: &AsyncApp,
     ) -> Task<Result<ContextServerCommand>> {
+        if let Some(error) = self.command_error {
+            return Task::ready(Err(anyhow::anyhow!(error)));
+        }
         Task::ready(Ok(ContextServerCommand {
             path: self.path.clone(),
             args: vec!["arg1".to_string(), "arg2".to_string()],
