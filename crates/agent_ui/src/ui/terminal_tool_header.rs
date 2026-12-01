@@ -22,6 +22,7 @@ pub struct TerminalToolHeader {
     is_expanded: bool,
     elapsed: Option<Duration>,
     running: bool,
+    status: Option<(&'static str, Color)>,
     truncated_tooltip: Option<SharedString>,
     failed: bool,
     exit_code: Option<i64>,
@@ -45,6 +46,7 @@ impl TerminalToolHeader {
             is_expanded,
             elapsed: None,
             running: false,
+            status: None,
             truncated_tooltip: None,
             failed: false,
             exit_code: None,
@@ -62,6 +64,11 @@ impl TerminalToolHeader {
 
     pub fn running(mut self, running: bool) -> Self {
         self.running = running;
+        self
+    }
+
+    pub fn status(mut self, label: &'static str, color: Color) -> Self {
+        self.status = Some((label, color));
         self
     }
 
@@ -116,6 +123,7 @@ impl RenderOnce for TerminalToolHeader {
             is_expanded,
             elapsed,
             running,
+            status,
             truncated_tooltip,
             failed,
             exit_code,
@@ -126,12 +134,6 @@ impl RenderOnce for TerminalToolHeader {
         } = self;
 
         let child_id = |name: &str| format!("terminal-tool-{name}-{id}");
-
-        let header_bg = cx
-            .theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025));
 
         let header_row = h_flex()
             .id(child_id("header"))
@@ -168,13 +170,21 @@ impl RenderOnce for TerminalToolHeader {
                         .when(truncated_tooltip.is_some(), |s| s.mr_0()),
                 )
             })
+            .when_some(status, |header, (label, color)| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("terminal-tool-status-{label}"))
+                        .child(Label::new(label).size(LabelSize::XSmall).color(color)),
+                )
+            })
             .when(running, |header| {
                 header
                     .gap_1p5()
                     .child(
                         Icon::new(IconName::LoadCircle)
                             .size(IconSize::Small)
-                            .color(Color::Muted)
+                            .color(Color::Accent)
                             .with_rotate_animation(2),
                     )
                     .when_some(on_stop, |header, handler| {
@@ -245,7 +255,6 @@ impl RenderOnce for TerminalToolHeader {
         v_flex()
             .group(hover_group)
             .text_xs()
-            .bg(header_bg)
             .child(header_row)
             .children(command_slot)
     }

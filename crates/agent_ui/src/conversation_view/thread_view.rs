@@ -42,7 +42,8 @@ use language_model::{
 };
 use picker::{Picker, PickerDelegate};
 use project::ResolvedPath;
-use settings::{update_settings_file, update_settings_file_with_completion};
+use settings::{UserMessageLayout, update_settings_file, update_settings_file_with_completion};
+use theme_settings::ThemeSettings;
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
     SplitButton, SplitButtonStyle, Tab, ToggleState,
@@ -964,6 +965,7 @@ pub struct ThreadView {
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
+    editing_message_expansion: Option<(Instant, Pixels)>,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
@@ -1065,6 +1067,8 @@ impl ToolCallLayout {
         }
     }
 }
+
+const USER_MESSAGE_EXPANSION_DURATION: Duration = Duration::from_millis(160);
 
 fn full_path_for_empty_project_path(file: &dyn language::File, cx: &App) -> Option<String> {
     if file.path().file_name().is_some() {
@@ -1583,6 +1587,7 @@ impl ThreadView {
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
+            editing_message_expansion: None,
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
@@ -2130,7 +2135,44 @@ impl ThreadView {
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Focus) => {
                 if self.can_edit_user_message(event.entry_index, cx) {
+                    self.editing_message_expansion = self
+                        .list_state
+                        .bounds_for_item(event.entry_index)
+                        .map(|bounds| (cx.background_executor().now(), bounds.size.width));
                     self.editing_message = Some(event.entry_index);
+                    if let Some(expansion) = self.editing_message_expansion
+                        && !cx.reduce_motion()
+                        && AgentSettings::get_global(cx).user_message_layout
+                            == UserMessageLayout::Bubble
+                    {
+                        let entry_index = event.entry_index;
+                        cx.spawn(async move |this, cx| {
+                            let executor = cx.background_executor().clone();
+                            loop {
+                                executor.timer(Duration::from_millis(16)).await;
+                                if !this
+                                    .update(cx, |this, cx| {
+                                        if this.editing_message_expansion != Some(expansion)
+                                            || this.editing_message != Some(entry_index)
+                                        {
+                                            return false;
+                                        }
+                                        this.list_state
+                                            .remeasure_items(entry_index..entry_index + 1);
+                                        cx.notify();
+                                        executor.now().saturating_duration_since(expansion.0)
+                                            < USER_MESSAGE_EXPANSION_DURATION
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    self.list_state
+                        .remeasure_items(event.entry_index..event.entry_index + 1);
                     cx.notify();
                 }
             }
@@ -2141,6 +2183,8 @@ impl ThreadView {
                 {
                     if editor.read(cx).text(cx).as_str() == user_message.content.to_markdown(cx) {
                         self.editing_message = None;
+                        self.list_state
+                            .remeasure_items(event.entry_index..event.entry_index + 1);
                         cx.notify();
                     }
                 }
@@ -4012,6 +4056,7 @@ impl ThreadView {
                 .and_then(|e| e.message_editor())
                 .cloned()
         {
+            self.list_state.remeasure_items(index..index + 1);
             editor.update(cx, |editor, cx| {
                 if let Some(user_message) = self
                     .thread
@@ -4637,9 +4682,7 @@ impl ThreadView {
     }
 
     fn activity_bar_bg(&self, cx: &Context<Self>) -> Hsla {
-        let editor_bg_color = cx.theme().colors().editor_background;
-        let active_color = cx.theme().colors().element_selected;
-        editor_bg_color.blend(active_color.opacity(0.3))
+        cx.theme().colors().panel_background
     }
 
     pub fn render_activity_bar(
@@ -4687,10 +4730,6 @@ impl ThreadView {
         let queue_expanded = self.queue_expanded;
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
-        // Drop shadows have no opaque surface to blend into on a transparent
-        // window, so they render as a dark halo; only apply them when opaque.
-        let opaque_window =
-            cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
 
         h_flex()
             .w_full()
@@ -4703,16 +4742,8 @@ impl ThreadView {
                     .flex_shrink_1()
                     .flex_grow_0()
                     .max_w_full()
-                    .bg(self.activity_bar_bg(cx))
-                    .border_1()
-                    .border_b_0()
+                    .border_t_1()
                     .border_color(cx.theme().colors().border)
-                    .when(opaque_window, |this| {
-                        this.shadow(vec![
-                            gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
-                                .blur_radius(px(2.)),
-                        ])
-                    })
                     .when_some(awaiting_permission, |this, element| this.child(element))
                     .when(
                         has_awaiting_permission
@@ -5655,6 +5686,13 @@ impl ThreadView {
                 })
         } else {
             let status_label = plan_summary_label(&stats, plan.entries().len());
+            let status_color = if stats.in_progress_entry.is_some() {
+                Color::Accent
+            } else if stats.pending == 0 && stats.cancelled == 0 && stats.completed > 0 {
+                Color::Success
+            } else {
+                Color::Muted
+            };
 
             h_flex()
                 .debug_selector(|| format!("plan-status-{status_label}"))
@@ -5669,7 +5707,7 @@ impl ThreadView {
                 .child(
                     Label::new(status_label)
                         .size(LabelSize::Small)
-                        .color(Color::Muted)
+                        .color(status_color)
                         .mr_1(),
                 )
         }
@@ -5808,6 +5846,13 @@ impl ThreadView {
         } else {
             IconName::ChevronDown
         };
+        let (status_icon, status_color) = match &compaction.status {
+            acp_thread::ContextCompactionStatus::InProgress => (IconName::Compact, Color::Accent),
+            acp_thread::ContextCompactionStatus::Completed => (IconName::Check, Color::Success),
+            acp_thread::ContextCompactionStatus::Failed => (IconName::XCircle, Color::Error),
+            acp_thread::ContextCompactionStatus::Canceled => (IconName::Close, Color::Muted),
+            acp_thread::ContextCompactionStatus::Other(_) => (IconName::Compact, Color::Muted),
+        };
         let header = h_flex()
             .gap_1()
             .w_full()
@@ -5815,12 +5860,13 @@ impl ThreadView {
             .child(
                 Button::new(id, header_label)
                     .label_size(LabelSize::Small)
+                    .color(status_color)
                     .loading(is_compacting)
                     .disabled(!has_details)
                     .start_icon(
-                        Icon::new(IconName::Compact)
+                        Icon::new(status_icon)
                             .size(IconSize::XSmall)
-                            .color(Color::Muted),
+                            .color(status_color),
                     )
                     .when(has_details, |this| {
                         this.end_icon(
@@ -5845,12 +5891,9 @@ impl ThreadView {
                     .pt_1p5()
                     .mb_1p5()
                     .gap_1p5()
-                    .border_1()
-                    .border_color(gpui::transparent_black())
                     .child(header)
                     .when_some(details, |this, (summary, error)| {
-                        this.border_color(self.tool_card_border_color(cx))
-                            .bg(cx.theme().colors().editor_background.opacity(0.2))
+                        this.pl_2()
                             .when(summary.blocks().len() > 0, |this| {
                                 this.child(
                                     v_flex()
@@ -7138,8 +7181,6 @@ impl ThreadView {
                                     .debug_selector(|| "checkpoint-evidence-output".to_string())
                                     .max_h_40()
                                     .overflow_y_scroll()
-                                    .border_1()
-                                    .border_color(cx.theme().colors().border)
                                     .p_2()
                                     .child(Label::new(text).size(LabelSize::Small)),
                             )
@@ -9427,6 +9468,37 @@ impl ThreadView {
                     self.agent_id.clone()
                 };
 
+                let user_message_layout = AgentSettings::get_global(cx).user_message_layout;
+                let bubble_layout = user_message_layout == UserMessageLayout::Bubble;
+                let bubble_width = bubble_layout.then(|| {
+                    Self::user_message_bubble_width(message.content.source_blocks(), window, cx)
+                });
+                let full_width = !bubble_layout || editing;
+                let alignment = if full_width { "full" } else { "bubble" };
+                let expansion_width = bubble_width
+                    .filter(|_| editing && !cx.reduce_motion())
+                    .and_then(|width| {
+                        let (started, row_width) = self.editing_message_expansion?;
+                        let progress = cx
+                            .background_executor()
+                            .now()
+                            .saturating_duration_since(started)
+                            .as_secs_f32()
+                            / USER_MESSAGE_EXPANSION_DURATION.as_secs_f32();
+                        if progress >= 1. {
+                            return None;
+                        }
+                        let available_width = AgentSettings::get_global(cx)
+                            .max_content_width
+                            .map_or(row_width, |maximum| maximum.min(row_width))
+                            - rems(1.).to_pixels(window.rem_size());
+                        if available_width <= px(0.) {
+                            return None;
+                        }
+                        let start = width.min(available_width * 0.8);
+                        Some(start + (available_width - start) * gpui::ease_out_quint()(progress))
+                    });
+
                 v_flex()
                     .id(("user_message", entry_ix))
                     .map(|this| {
@@ -9437,16 +9509,34 @@ impl ThreadView {
                         }
                     })
                     .pb_3()
-                    .px_2()
+                    .when(bubble_layout || editing, |this| this.px_2())
                     .gap_1p5()
                     .w_full()
                     .child(
                         div()
                             .relative()
+                            .self_end()
+                            .when_some(bubble_width.filter(|_| !editing), |this, width| {
+                                this.w(width).max_w_4_5()
+                            })
+                            .when(full_width, |this| this.w_full())
+                            .when_some(expansion_width, |this, width| this.w(width).max_w_full())
+                            .debug_selector(move || format!("user-message-layout-{alignment}"))
                             .child(
-                                Self::message_bubble(cx)
+                                Self::user_message_bubble(cx)
                                     .py_3()
                                     .px_2()
+                                    .map(|this| {
+                                        if editing {
+                                            this.rounded_md()
+                                        } else if bubble_layout {
+                                            this.rounded_xl()
+                                                .border_1()
+                                                .border_color(cx.theme().colors().border_variant)
+                                        } else {
+                                            this.rounded_none()
+                                        }
+                                    })
                                     .when(is_indented, |this| {
                                         this.py_2().px_2().when(opaque_window, |this| {
                                             this.shadow_sm()
@@ -9454,21 +9544,12 @@ impl ThreadView {
                                     })
                                     .map(|this| {
                                         if !is_editable {
-                                            if is_subagent {
-                                                return this.border_dashed();
-                                            }
                                             return this;
                                         }
                                         if editing && editor_focus {
-                                            return this.border_color(focus_border);
+                                            return this.border_1().border_color(focus_border);
                                         }
-                                        if editing && !editor_focus {
-                                            return this.border_dashed()
-                                        }
-                                        this.when(opaque_window, |this| this.shadow_md())
-                                            .hover(|s| {
-                                                s.border_color(focus_border.opacity(0.8))
-                                            })
+                                        this.when(!editing && bubble_layout && opaque_window, |this| this.shadow_sm())
                                     })
                                     .text_xs()
                                     .child(editor.clone().into_any_element())
@@ -9571,7 +9652,7 @@ impl ThreadView {
 
                 let message_body = v_flex()
                     .w_full()
-                    .gap_3()
+                    .gap_1p5()
                     .children(chunks.iter().enumerate().filter_map(
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
@@ -9611,8 +9692,8 @@ impl ThreadView {
                     v_flex()
                         .id(("assistant-message", entry_ix))
                         .px_5()
-                        .py_1p5()
-                        .when(is_last, |this| this.pb_4())
+                        .py_1()
+                        .when(is_last, |this| this.pb_3())
                         .w_full()
                         .text_ui(cx)
                         .child(message_body)
@@ -10854,13 +10935,47 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn message_bubble(cx: &App) -> Div {
+    fn user_message_bubble_width(
+        blocks: &[acp_v2::ContentBlock],
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
+        let settings = ThemeSettings::get_global(cx);
+        let text_style = TextStyle {
+            font_family: settings.agent_buffer_font_family().clone(),
+            font_fallbacks: settings.buffer_font.fallbacks.clone(),
+            font_features: settings.buffer_font.features.clone(),
+            font_weight: settings.buffer_font.weight,
+            ..Default::default()
+        };
+        let font_size = settings.agent_buffer_font_size(cx);
+        let mut width = px(0.);
+        let mut line_count = 0;
+        for block in blocks {
+            let acp_v2::ContentBlock::Text(text) = block else {
+                return px(640.);
+            };
+            for line in text.text.lines() {
+                line_count += 1;
+                if line_count > 16 || line.len() > 512 || line.contains('\t') {
+                    return px(640.);
+                }
+                let run = text_style.to_run(line.len());
+                let shaped = window.text_system().shape_line(
+                    line.to_owned().into(),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                width = width.max(shaped.width);
+            }
+        }
+        (width + font_size * 3. + rems(1.).to_pixels(window.rem_size())).clamp(px(96.), px(640.))
+    }
+
+    fn user_message_bubble(cx: &App) -> Div {
         let colors = cx.theme().colors();
-        v_flex()
-            .min_w_0()
-            .bg(colors.editor_background)
-            .border_1()
-            .border_color(colors.border)
+        v_flex().min_w_0().rounded_md().bg(colors.editor_background)
     }
 
     fn message_disclosure(
@@ -10875,6 +10990,7 @@ impl ThreadView {
             IconName::ChevronRight
         };
         Button::new(id, label)
+            .size(ButtonSize::Compact)
             .label_size(LabelSize::Small)
             .color(Color::Muted)
             .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
@@ -10913,11 +11029,14 @@ impl ThreadView {
         let collapsible = fold_activity && purpose == AssistantMessagePurpose::Activity;
         let expanded = !collapsible || self.entry_view_state.read(cx).is_activity_expanded(key);
 
-        Self::message_bubble(cx)
+        v_flex()
+            .min_w_0()
             .id(("assistant-message-chunk", chunk_ix))
             .w_full()
-            .gap_1p5()
-            .p_2()
+            .gap_1()
+            .when(purpose == AssistantMessagePurpose::Response, |this| {
+                this.py_0p5()
+            })
             .when(collapsible, |this| {
                 this.debug_selector(move || format!("activity-block-{entry_ix}-{chunk_ix}"))
             })
@@ -11002,16 +11121,17 @@ impl ThreadView {
             }
         }
 
-        let bubble_background = cx.theme().colors().editor_background;
+        let panel_background = cx.theme().colors().panel_background;
         let header = Self::message_disclosure("thinking", "Thinking", IconName::ToolThink, is_open)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_thinking_block_expansion(key, window, cx);
             }));
 
-        Self::message_bubble(cx)
+        v_flex()
+            .min_w_0()
             .id(("thinking-block", chunk_ix))
-            .gap_1p5()
-            .p_2()
+            .debug_selector(move || format!("thinking-block-{entry_ix}-{chunk_ix}"))
+            .gap_1()
             .child(self.render_message_context_menu(
                 entry_ix,
                 None,
@@ -11043,8 +11163,8 @@ impl ThreadView {
                         .when(is_constrained, |this| {
                             this.child(div().absolute().inset_0().size_full().bg(linear_gradient(
                                 180.,
-                                linear_color_stop(bubble_background.opacity(0.8), 0.),
-                                linear_color_stop(bubble_background.opacity(0.), 0.1),
+                                linear_color_stop(panel_background.opacity(0.8), 0.),
+                                linear_color_stop(panel_background.opacity(0.), 0.1),
                             )))
                         }),
                 )
@@ -11344,9 +11464,9 @@ impl ThreadView {
                     .children(participant),
             )
             .child(
-                Self::message_bubble(cx)
+                div()
+                    .min_w_0()
                     .id(("session-message", entry_ix))
-                    .p_2()
                     .child(self.render_message_content(entry_ix, 0, &message.content, window, cx)),
             )
     }
@@ -11405,7 +11525,7 @@ impl ThreadView {
     fn render_collapsible_command(
         &self,
         group: SharedString,
-        is_preview: bool,
+        preview_status: Option<(&'static str, Color)>,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -11424,26 +11544,31 @@ impl ThreadView {
         style.container_style.text.font_size = Some(rems_from_px(12_f32).into());
         style.container_style.text.line_height = Some(rems_from_px(17_f32).into());
         style.height_is_multiple_of_line_height = true;
-        // Soft-wrap the command instead of horizontally scrolling it: the card is
-        // narrow, and in scroll mode a long command wraps anyway but its wrapped
-        // lines don't pick up the code block's left padding. Wrap mode lays the
-        // text out as a normal block inside the padded content box, so every
-        // line (wrapped or not) is padded consistently.
+        // The command card supplies the padding so wrapped lines share the same inset.
         style.code_block_overflow_x_scroll = false;
-
-        let header_bg = self.tool_card_header_bg(cx);
-        let run_command_label = if is_preview {
-            Some(
-                h_flex().h_6().child(
+        style.code_block.padding = Default::default();
+        style.code_block.margin = Default::default();
+        style.code_block.background = None;
+        style.code_block.border_widths = Default::default();
+        let run_command_label = preview_status.map(|(status_label, status_color)| {
+            h_flex()
+                .gap_1p5()
+                .child(
+                    Icon::new(IconName::ToolTerminal)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
                     Label::new("Run Command")
-                        .buffer_font(cx)
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
-                ),
-            )
-        } else {
-            None
-        };
+                )
+                .child(
+                    Label::new(status_label)
+                        .size(LabelSize::XSmall)
+                        .color(status_color),
+                )
+        });
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
@@ -11462,9 +11587,11 @@ impl ThreadView {
         v_flex()
             .group(group)
             .relative()
-            .p_1p5()
-            .bg(header_bg)
-            .when(is_preview, |this| this.pt_1().children(run_command_label))
+            .gap_1()
+            .py_1p5()
+            .pl_2()
+            .pr_6()
+            .children(run_command_label)
             .child(markdown_element)
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
@@ -11515,6 +11642,16 @@ impl ThreadView {
                     || output.exit_status.signal.is_some()
             });
 
+        let command_status = match tool_call.status() {
+            status @ (ToolCallStatus::Rejected
+            | ToolCallStatus::Canceled
+            | ToolCallStatus::Failed) => status,
+            _ if needs_confirmation => ToolCallStatus::WaitingForConfirmation,
+            _ if command_failed => ToolCallStatus::Failed,
+            _ if command_finished => ToolCallStatus::Completed,
+            status => status,
+        };
+        let (_, status_color, status_label) = Self::tool_call_status_presentation(command_status);
         let time_elapsed = if let Some(output) = output {
             output.ended_at.duration_since(started_at)
         } else {
@@ -11533,7 +11670,7 @@ impl ThreadView {
 
         let command_element = self.render_collapsible_command(
             header_group.clone(),
-            false,
+            None,
             tool_call.label.clone(),
             window,
             cx,
@@ -11568,7 +11705,8 @@ impl ThreadView {
         let header =
             TerminalToolHeader::new(terminal_header_id, header_group, working_dir, is_expanded)
                 .elapsed(time_elapsed)
-                .running(!command_finished && !needs_confirmation)
+                .status(status_label, status_color)
+                .running(command_status == ToolCallStatus::InProgress)
                 .on_toggle_expand(cx.listener({
                     let id = tool_call.id.clone();
                     move |this, _event, window, cx| {
@@ -11596,7 +11734,7 @@ impl ThreadView {
                 .when_some(truncated_tooltip, |header, tooltip| {
                     header.truncated(tooltip)
                 })
-                .when(tool_failed || command_failed, |header| {
+                .when(command_status == ToolCallStatus::Failed, |header| {
                     header.failed(output.and_then(|output| output.exit_status.exit_code))
                 })
                 .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
@@ -11642,11 +11780,10 @@ impl ThreadView {
 
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
-                this.my_1p5()
+                this.my_1()
                     .mx_5()
-                    .border_1()
-                    .when(tool_failed || command_failed, |card| card.border_dashed())
-                    .border_color(border_color)
+                    .rounded_md()
+                    .bg(cx.theme().colors().editor_background)
             })
             .overflow_hidden()
             .map(|this| {
@@ -11886,6 +12023,12 @@ impl ThreadView {
             .unwrap_or((false, focus_handle.clone()));
 
         let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
+        let display_status = if needs_confirmation {
+            ToolCallStatus::WaitingForConfirmation
+        } else {
+            tool_call.status()
+        };
+        let (_, status_color, status_label) = Self::tool_call_status_presentation(display_status);
 
         let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
 
@@ -12140,7 +12283,7 @@ impl ThreadView {
                 if is_terminal_tool {
                     this.child(self.render_collapsible_command(
                         card_header_id.clone(),
-                        true,
+                        Some((status_label, status_color)),
                         tool_call.label.clone(),
                         window,
                         cx,
@@ -12152,11 +12295,7 @@ impl ThreadView {
                             .relative()
                             .w_full()
                             .justify_between()
-                            .when(use_card_layout, |this| {
-                                this.p_0p5()
-                                    .rounded_t(rems_from_px(5_f32))
-                                    .bg(self.tool_card_header_bg(cx))
-                            })
+                            .when(use_card_layout, |this| this.p_0p5())
                             .child(self.render_tool_call_label(
                                 entry_ix,
                                 tool_call,
@@ -12164,6 +12303,7 @@ impl ThreadView {
                                 is_cancelled_edit,
                                 has_diff_changes,
                                 use_card_layout,
+                                display_status,
                                 window,
                                 cx,
                             ))
@@ -12306,11 +12446,8 @@ impl ThreadView {
                 if matches!(layout, ToolCallLayout::Embedded | ToolCallLayout::Floating) {
                     this
                 } else if use_card_layout {
-                    this.my_1p5()
+                    this.my_1()
                         .rounded_md()
-                        .border_1()
-                        .when(failed_or_canceled, |this| this.border_dashed())
-                        .border_color(self.tool_card_border_color(cx))
                         .bg(cx.theme().colors().editor_background)
                         .overflow_hidden()
                 } else {
@@ -13633,7 +13770,6 @@ impl ThreadView {
         v_flex()
             .p_3()
             .gap_1()
-            .bg(cx.theme().colors().editor_background)
             .child(bar(0, "w_4_5"))
             .child(bar(1, "w_1_4"))
             .child(bar(2, "w_2_4"))
@@ -13679,6 +13815,7 @@ impl ThreadView {
         has_failed: bool,
         has_diff_changes: bool,
         use_card_layout: bool,
+        display_status: ToolCallStatus,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -13702,7 +13839,7 @@ impl ThreadView {
                     Some(
                         IconDecoration::new(
                             IconDecorationKind::Triangle,
-                            self.tool_card_header_bg(cx),
+                            cx.theme().colors().panel_background,
                             cx,
                         )
                         .color(cx.theme().status().warning)
@@ -13739,7 +13876,7 @@ impl ThreadView {
         };
 
         let (status_icon, status_color, status_label) =
-            Self::tool_call_status_presentation(tool_call.status());
+            Self::tool_call_status_presentation(display_status);
         let status = h_flex()
             .flex_none()
             .gap_1()
@@ -13750,12 +13887,13 @@ impl ThreadView {
             )
             .when(
                 matches!(
-                    tool_call.status(),
+                    display_status,
                     ToolCallStatus::Pending
                         | ToolCallStatus::InProgress
                         | ToolCallStatus::WaitingForConfirmation
                         | ToolCallStatus::Failed
                         | ToolCallStatus::Rejected
+                        | ToolCallStatus::Canceled
                 ),
                 |this| {
                     this.child(
@@ -13766,32 +13904,19 @@ impl ThreadView {
                 },
             );
 
-        let gradient_overlay = {
+        let panel_background = cx.theme().colors().panel_background;
+        let gradient_overlay =
             div()
                 .absolute()
                 .top_0()
                 .right_0()
                 .w_12()
                 .h_full()
-                .map(|this| {
-                    if use_card_layout {
-                        this.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(self.tool_card_header_bg(cx), 1.),
-                            linear_color_stop(self.tool_card_header_bg(cx).opacity(0.2), 0.),
-                        ))
-                    } else {
-                        this.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(cx.theme().colors().panel_background, 1.),
-                            linear_color_stop(
-                                cx.theme().colors().panel_background.opacity(0.2),
-                                0.,
-                            ),
-                        ))
-                    }
-                })
-        };
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(panel_background, 1.),
+                    linear_color_stop(panel_background.opacity(0.2), 0.),
+                ));
 
         h_flex()
             .relative()
@@ -14328,7 +14453,9 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        let mut markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        markdown_style.code_block.background = None;
+        markdown_style.code_block.border_widths = Default::default();
         let output = self
             .render_numbered_read_file_output(
                 markdown.clone(),
@@ -14539,22 +14666,32 @@ impl ThreadView {
         let has_no_title_or_canceled = !has_title || is_failed_or_canceled;
 
         let title = state.title(thread_title);
-        let status_label = match state.status {
-            SubagentStatus::Running => "Running",
-            SubagentStatus::Canceled => "Canceled",
-            SubagentStatus::Failed => "Failed",
-            SubagentStatus::Completed => "Completed",
-            SubagentStatus::Unknown => "Unknown",
+        let awaiting_action = is_running
+            && (is_pending_tool_call
+                || thread.as_ref().is_some_and(|thread| {
+                    thread.read(cx).foreground_activity() == ForegroundActivity::RequiresAction
+                }));
+        let (status_label, status_color) = match state.status {
+            SubagentStatus::Running if awaiting_action => ("Waiting for input", Color::Warning),
+            SubagentStatus::Running => ("Running", Color::Accent),
+            SubagentStatus::Canceled => ("Canceled", Color::Muted),
+            SubagentStatus::Failed => ("Failed", Color::Error),
+            SubagentStatus::Completed => ("Completed", Color::Success),
+            SubagentStatus::Unknown => ("Unknown", Color::Muted),
         };
 
-        let card_header_id = format!("subagent-header-{}", entry_ix);
         let status_icon = format!("status-icon-{}", entry_ix);
         let diff_stat_id = format!("subagent-diff-{}", entry_ix);
 
         let icon =
             h_flex().w_4().justify_center().child(match state.status {
+                SubagentStatus::Running if awaiting_action => Icon::new(IconName::Warning)
+                    .size(IconSize::Small)
+                    .color(status_color)
+                    .into_any_element(),
                 SubagentStatus::Running => SpinnerLabel::new()
                     .size(LabelSize::Small)
+                    .color(status_color)
                     .into_any_element(),
                 SubagentStatus::Canceled => {
                     div()
@@ -14603,20 +14740,15 @@ impl ThreadView {
 
         v_flex()
             .w_full()
-            .border_1()
-            .when(has_no_title_or_canceled, |this| this.border_dashed())
-            .border_color(self.tool_card_border_color(cx))
+            .rounded_md()
+            .bg(cx.theme().colors().editor_background)
             .overflow_hidden()
             .child(
                 h_flex()
-                    .group(&card_header_id)
                     .h_8()
                     .p_1()
                     .w_full()
                     .justify_between()
-                    .when(!has_no_title_or_canceled, |this| {
-                        this.bg(self.tool_card_header_bg(cx))
-                    })
                     .child(
                         h_flex()
                             .id(format!("subagent-title-{}", entry_ix))
@@ -14661,13 +14793,7 @@ impl ThreadView {
                                                     .size(LabelSize::Custom(
                                                         self.tool_name_font_size(),
                                                     ))
-                                                    .color(match state.status {
-                                                        SubagentStatus::Running => Color::Accent,
-                                                        SubagentStatus::Failed => Color::Error,
-                                                        SubagentStatus::Canceled => Color::Muted,
-                                                        SubagentStatus::Completed => Color::Success,
-                                                        SubagentStatus::Unknown => Color::Muted,
-                                                    })
+                                                    .color(status_color)
                                                     .truncate(),
                                             ),
                                     )
@@ -14718,15 +14844,13 @@ impl ThreadView {
                                 this.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                                     .child(
-                                        div().visible_on_hover(card_header_id).child(
-                                            Icon::new(if is_expanded {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .color(Color::Muted)
-                                            .size(IconSize::Small),
-                                        ),
+                                        Icon::new(if is_expanded {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .color(Color::Muted)
+                                        .size(IconSize::Small),
                                     )
                                     .on_click(cx.listener({
                                         let card_id = card_id.clone();
@@ -14942,13 +15066,6 @@ impl ThreadView {
             .h_56()
             .child(overlay)
             .into_any_element()
-    }
-
-    fn tool_card_header_bg(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025))
     }
 
     fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {

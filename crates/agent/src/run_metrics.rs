@@ -60,6 +60,7 @@ pub(crate) struct TurnLatency {
     request_attempts: u32,
     request_started_at: Option<Instant>,
     request_first_text_ms: Option<u64>,
+    latest_request_first_text_ms: Option<u64>,
     phase: Option<RequestPhase>,
 }
 
@@ -80,6 +81,7 @@ impl TurnLatency {
     pub(crate) fn begin_request(&mut self, now: Instant) {
         self.request_started_at = Some(now);
         self.request_first_text_ms = None;
+        self.latest_request_first_text_ms = None;
         self.request_attempts = self.request_attempts.saturating_add(1);
         if self.preparation_ms.is_none() {
             self.preparation_ms = self.elapsed_ms(now);
@@ -124,6 +126,7 @@ impl TurnLatency {
 
     pub(crate) fn finish_request(&mut self) -> Option<AgentRequestSample> {
         self.request_started_at.take()?;
+        self.latest_request_first_text_ms = self.request_first_text_ms;
         Some(AgentRequestSample {
             time_to_first_token_ms: self.request_first_text_ms.take(),
             ..Default::default()
@@ -138,7 +141,10 @@ impl TurnLatency {
         snapshot.preparation_ms = self.preparation_ms;
         snapshot.response_ms = self.response_ms;
         snapshot.first_activity_ms = self.first_activity_ms;
-        snapshot.time_to_first_token_ms = self.first_text_ms;
+        snapshot.time_to_first_token_ms = self
+            .request_first_text_ms
+            .or(self.latest_request_first_text_ms)
+            .or(self.first_text_ms);
         snapshot.request_attempts = self.request_attempts;
         snapshot.phase = self.phase;
     }
@@ -489,7 +495,7 @@ mod tests {
         assert_eq!(snapshot.preparation_ms, Some(100));
         assert_eq!(snapshot.response_ms, Some(400));
         assert_eq!(snapshot.first_activity_ms, Some(600));
-        assert_eq!(snapshot.time_to_first_token_ms, Some(600));
+        assert_eq!(snapshot.time_to_first_token_ms, Some(200));
         assert_eq!(snapshot.request_attempts, 3);
         assert_eq!(snapshot.phase, Some(RequestPhase::Streaming));
     }

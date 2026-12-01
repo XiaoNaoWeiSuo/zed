@@ -97,6 +97,30 @@ pub enum ThinkingBlockDisplay {
     AlwaysCollapsed,
 }
 
+/// How user messages are laid out in the conversation.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UserMessageLayout {
+    /// Render user messages as right-aligned bubbles.
+    #[default]
+    Bubble,
+    /// Render user messages across the conversation width.
+    FullWidth,
+}
+
 /// How much tool activity is shown in the conversation by default.
 #[derive(
     Clone,
@@ -253,6 +277,10 @@ pub struct AutoCompactSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
+    /// Layout used for user messages in the conversation.
+    ///
+    /// Default: bubble
+    pub user_message_layout: Option<UserMessageLayout>,
     /// Create a separate Git worktree when sending a new conversation's first message.
     pub new_thread_in_worktree: Option<bool>,
     /// Remember the worktree choice separately for each project.

@@ -13772,6 +13772,12 @@ pub(crate) mod tests {
         let first_text_bounds = cx
             .debug_bounds("message-content-1-1-0")
             .expect("first text content");
+        let thinking_bounds = cx
+            .debug_bounds("thinking-block-1-0")
+            .expect("collapsed thinking row");
+        assert_eq!(thinking_bounds.left(), first_text_bounds.left());
+        let gap = first_text_bounds.top() - thinking_bounds.bottom();
+        assert!((px(0.)..=px(12.)).contains(&gap), "gap was {gap:?}");
         cx.simulate_mouse_down(
             first_text_bounds.center(),
             gpui::MouseButton::Right,
@@ -16124,6 +16130,67 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_user_message_layout_switches_and_expands_for_editing(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_local_user_message(ClientUserMessageId::new(), vec!["Hi".into()], cx)
+            })
+            .expect("user message");
+        cx.run_until_parked();
+        let initial = cx
+            .debug_bounds("user-message-layout-bubble")
+            .expect("default bubble");
+        let editor = view.read_with(cx, |view, cx| {
+            view.entry_view_state
+                .read(cx)
+                .entry(0)
+                .and_then(|entry| entry.message_editor())
+                .expect("message editor")
+                .clone()
+        });
+        cx.focus(&editor);
+        cx.executor().advance_clock(Duration::from_millis(48));
+        cx.run_until_parked();
+        let expanding = cx
+            .debug_bounds("user-message-layout-full")
+            .expect("expanding editor");
+        cx.executor().advance_clock(Duration::from_millis(160));
+        cx.run_until_parked();
+        let editing = cx
+            .debug_bounds("user-message-layout-full")
+            .expect("expanded editor");
+        assert!(expanding.size.width > initial.size.width);
+        assert!(editing.size.width > expanding.size.width);
+        assert_eq!(editing.right(), initial.right());
+        view.update_in(cx, |view, window, cx| {
+            view.cancel_editing(&Default::default(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("user-message-layout-bubble"), Some(initial));
+
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                let result = store
+                    .set_user_settings(r#"{"agent":{"user_message_layout":"full_width"}}"#, cx);
+                assert!(result.parse_error().is_none());
+            });
+        });
+        cx.run_until_parked();
+        let full = cx
+            .debug_bounds("user-message-layout-full")
+            .expect("full-width message");
+        assert!(full.size.width >= editing.size.width);
+    }
+
+    #[gpui::test]
     async fn test_user_message_is_editable_when_thread_can_rewind(cx: &mut TestAppContext) {
         assert!(user_message_is_editable(StubAgentConnection::new(), false, cx).await);
     }
@@ -17378,6 +17445,7 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("terminal-tool-failed-Some(7)").is_some());
+        assert!(cx.debug_bounds("terminal-tool-status-Failed").is_some());
         assert!(
             renderer
                 .read_with(cx, |terminal, _| terminal.get_content())
@@ -17791,6 +17859,10 @@ pub(crate) mod tests {
         let floating_body = cx
             .debug_bounds("floating-terminal-tool-call-body")
             .expect("the command and its output should render in a bounded floating body");
+        assert!(
+            cx.debug_bounds("terminal-tool-status-Waiting for confirmation")
+                .is_some()
+        );
         let viewport = cx.update(|window, _| window.viewport_size());
 
         assert!(

@@ -1464,6 +1464,7 @@ impl Render for TerminalView {
         let focused = self.focus_handle.is_focused(window);
         let content_mode = self.content_mode(window, cx);
         let content_corner_radii = self.content_background_corner_radii(&content_mode, cx);
+        let standalone = matches!(self.mode, TerminalMode::Standalone);
 
         div()
             .id("terminal-view")
@@ -1523,7 +1524,9 @@ impl Render for TerminalView {
                 div()
                     .id("terminal-view-container")
                     .size_full()
-                    .bg(cx.theme().colors().editor_background)
+                    .when(standalone, |this| {
+                        this.bg(cx.theme().colors().editor_background)
+                    })
                     .when_some(self.background_corner_radii, |this, radii| {
                         this.rounded_tl(radii.top_left)
                             .rounded_tr(radii.top_right)
@@ -1534,7 +1537,9 @@ impl Render for TerminalView {
                         div()
                             .size_full()
                             .pt(self.content_top_padding)
-                            .bg(cx.theme().colors().terminal_background)
+                            .when(standalone, |this| {
+                                this.bg(cx.theme().colors().terminal_background)
+                            })
                             .rounded_tl(content_corner_radii.top_left)
                             .rounded_tr(content_corner_radii.top_right)
                             .rounded_bl(content_corner_radii.bottom_left)
@@ -1557,7 +1562,11 @@ impl Render for TerminalView {
                                 .show_along(ScrollAxes::Vertical)
                                 .with_stable_track_along(
                                     ScrollAxes::Vertical,
-                                    colors.editor_background,
+                                    if standalone {
+                                        colors.editor_background
+                                    } else {
+                                        colors.panel_background
+                                    },
                                 )
                                 .tracked_scroll_handle(&self.scroll_handle),
                             window,

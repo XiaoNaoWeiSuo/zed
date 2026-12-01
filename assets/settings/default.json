@@ -1415,6 +1415,9 @@
     "thinking_display": "auto",
     // "compact" groups completed tool activity; "detailed" shows every call separately.
     "message_detail": "compact",
+    // Layout for user messages in the agent conversation.
+    // Default: bubble
+    "user_message_layout": "bubble",
     // Whether clicking the stop button on a running terminal tool should also cancel the agent's generation.
     // Note that this only applies to the stop button, not to ctrl+c inside the terminal.
     //

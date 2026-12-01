@@ -115,7 +115,9 @@ impl AgentUsageIndicator {
         } else if self.turn_timer_refresh_task.is_none() {
             self.turn_timer_refresh_task = Some(cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(TURN_TIMER_REFRESH_INTERVAL).await;
+                    cx.background_executor()
+                        .timer(TURN_TIMER_REFRESH_INTERVAL)
+                        .await;
                     if this.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
@@ -142,7 +144,7 @@ impl AgentUsageIndicator {
                 .id("agent-turn-timer")
                 .tooltip(self.metric_tooltip(turn_history::Metric::Duration))
                 .child(
-                    Label::new(format!("{:.1}s Turn", elapsed.as_secs_f64()))
+                    Label::new(format!("{} Turn", format_turn_duration(elapsed)))
                         .size(LabelSize::XSmall),
                 )
                 .into_any_element(),
@@ -335,7 +337,10 @@ impl Render for AgentUsageIndicator {
                 div()
                     .id("agent-cache-hit-rate")
                     .tooltip(self.metric_tooltip(turn_history::Metric::Cache))
-                    .child(Label::new(format!("Cache {:.1}%", cache_hit_rate * 100.0)).size(LabelSize::XSmall))
+                    .child(
+                        Label::new(format!("Cache {:.1}%", cache_hit_rate * 100.0))
+                            .size(LabelSize::XSmall),
+                    )
                     .into_any_element(),
             );
         }
@@ -344,7 +349,9 @@ impl Render for AgentUsageIndicator {
                 div()
                     .id("tokens-per-second")
                     .tooltip(self.metric_tooltip(turn_history::Metric::Decode))
-                    .child(Label::new(format!("{tokens_per_second:.0} tok/s")).size(LabelSize::XSmall))
+                    .child(
+                        Label::new(format!("{tokens_per_second:.0} tok/s")).size(LabelSize::XSmall),
+                    )
                     .into_any_element(),
             );
         }
@@ -431,6 +438,23 @@ fn latency_tooltip(snapshot: &AgentMetricsSnapshot) -> String {
         elapsed(snapshot.time_to_first_token_ms),
         snapshot.request_attempts,
     )
+}
+
+fn format_turn_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+
+    let minutes = seconds / 60;
+    let remaining_seconds = seconds % 60;
+    if minutes < 60 {
+        return format!("{minutes}m {remaining_seconds:02}s");
+    }
+
+    let hours = minutes / 60;
+    let remaining_minutes = minutes % 60;
+    format!("{hours}h {remaining_minutes:02}m {remaining_seconds:02}s")
 }
 
 fn short_tokens(tokens: u64) -> String {

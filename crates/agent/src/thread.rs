@@ -12590,13 +12590,12 @@ mod tests {
                 )
                 .expect("next request text");
             thread.publish_run_metrics(cx, true);
-            assert_eq!(
-                metrics
-                    .read(cx)
-                    .snapshot_for(&thread.id.to_string())
-                    .and_then(|snapshot| snapshot.time_to_first_token_ms),
-                Some(first_text)
-            );
+            let next_request_first_text = metrics
+                .read(cx)
+                .snapshot_for(&thread.id.to_string())
+                .and_then(|snapshot| snapshot.time_to_first_token_ms)
+                .expect("next request first text");
+            assert!(next_request_first_text < first_text);
             thread.latency.start(Instant::now());
             thread.publish_run_metrics(cx, true);
             assert_eq!(
