@@ -1,10 +1,11 @@
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions,
     ContextServerConfiguration, ForegroundWork, PendingSessionUpdates, ReadOnlyConfigOptions,
-    UnsupportedVersion, apply_v2_session_notification, close_undelivered_session,
-    drain_foreground_queue, enqueue_notification, first_class_terminal_auth_task,
-    is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
-    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    UnsupportedVersion, apply_v2_session_notification, auth_status::ConnectionAuthStatus,
+    close_undelivered_session, drain_foreground_queue, enqueue_notification,
+    first_class_terminal_auth_task, is_disconnect_error, is_resource_not_found, map_acp_error,
+    mcp_configurations_for_project, runtime, transport, with_v2_client_ingress,
+    work_dirs_from_session_info,
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
@@ -200,6 +201,8 @@ pub struct AcpV2Connection {
     initialize_response: acp::InitializeResponse,
     agent_server_store: WeakEntity<AgentServerStore>,
     request_elicitations: Entity<ElicitationStore>,
+    auth_status: Rc<ConnectionAuthStatus>,
+    supports_auth_status: bool,
     debug_log: AcpDebugLog,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
@@ -340,8 +343,10 @@ impl AcpV2Connection {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
+        let auth_status = ConnectionAuthStatus::new();
         let context = ClientContext {
             sessions: sessions.clone(),
+            auth_status: Rc::downgrade(&auth_status),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: request_elicitations.clone(),
@@ -443,6 +448,19 @@ impl AcpV2Connection {
             runtime.borrow().is_some(),
             "Agent connection shut down during startup"
         );
+        let supports_auth_status = initialize_response
+            .capabilities
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.status.is_some());
+        if supports_auth_status {
+            let status_request = connection
+                .send_request(acp::AuthStatusRequest::new())
+                .block_task();
+            cx.update(|cx| {
+                auth_status.query(async move { status_request.await.ok() }, cx);
+            });
+        }
         Ok(Self {
             id,
             connection,
@@ -450,6 +468,8 @@ impl AcpV2Connection {
             initialize_response,
             agent_server_store,
             request_elicitations,
+            auth_status,
+            supports_auth_status,
             debug_log,
             dispatch_tx,
             sessions,
@@ -1338,6 +1358,7 @@ impl AcpV2Connection {
 
 impl AgentConnection for AcpV2Connection {
     fn shutdown(&self) {
+        self.auth_status.disconnect();
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
     }
@@ -1710,6 +1731,11 @@ impl AgentConnection for AcpV2Connection {
 
     fn auth_methods(&self) -> &[acp::AuthMethod] {
         &self.initialize_response.auth_methods
+    }
+
+    fn auth_status(&self) -> Option<watch::Receiver<Option<acp::AuthStatusResponse>>> {
+        self.supports_auth_status
+            .then(|| self.auth_status.receiver())
     }
 
     fn terminal_auth_task(

@@ -195,6 +195,11 @@ pub trait AgentConnection {
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod];
 
+    /// Authentication status updates for agents that advertise `auth.status`.
+    fn auth_status(&self) -> Option<watch::Receiver<Option<acp_v2::AuthStatusResponse>>> {
+        None
+    }
+
     fn terminal_auth_task(
         &self,
         _method: &acp_v2::AuthMethodId,

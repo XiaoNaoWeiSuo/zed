@@ -1,6 +1,7 @@
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
     ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
+    auth_status::{self, ConnectionAuthStatus},
     drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
     handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
@@ -89,6 +90,8 @@ pub struct AcpConnection {
     _settings_subscription: Subscription,
     _runtime: runtime::ClientRuntime,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+    auth_status: Rc<ConnectionAuthStatus>,
+    supports_auth_status: bool,
     _wait_task: Task<()>,
     _stderr_task: Shared<Task<()>>,
 }
@@ -434,7 +437,7 @@ fn client_builder(
         }};
     }
     macro_rules! on_notification {
-        ($handler:ident) => {{
+        ($handler:path) => {{
             let dispatch_sender = dispatch_sender.clone();
             async move |notification, _connection| {
                 enqueue_notification(&dispatch_sender, notification, $handler);
@@ -490,6 +493,10 @@ fn client_builder(
         )
         .on_receive_notification(
             on_notification!(handle_complete_elicitation),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            on_notification!(auth_status::update_v1),
             agent_client_protocol::on_receive_notification!(),
         )
 }
@@ -569,6 +576,7 @@ impl AcpConnection {
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
+        let auth_status = ConnectionAuthStatus::new();
 
         let (release_channel, version): (Option<&str>, String) = cx.update(|cx| {
             (
@@ -587,6 +595,7 @@ impl AcpConnection {
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            auth_status: Rc::downgrade(&auth_status),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -660,6 +669,24 @@ impl AcpConnection {
 
         if response.protocol_version < MINIMUM_SUPPORTED_VERSION {
             return Err(UnsupportedVersion.into());
+        }
+
+        let supports_auth_status = acp_beta && response.agent_capabilities.auth.status.is_some();
+        if supports_auth_status {
+            let status_request = connection
+                .send_request(acp::AuthStatusRequest::new())
+                .block_task();
+            cx.update(|cx| {
+                auth_status.query(
+                    async move {
+                        status_request
+                            .await
+                            .ok()
+                            .map(|response| auth_status::from_v1(response.state, response.accounts))
+                    },
+                    cx,
+                );
+            });
         }
 
         let wait_task = runtime::watch_process(
@@ -743,6 +770,8 @@ impl AcpConnection {
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
             accepts_subagent_updates,
+            auth_status,
+            supports_auth_status,
             request_elicitations,
             defaults,
             session_list,
@@ -789,6 +818,8 @@ impl AcpConnection {
             auth_methods: vec![],
             agent_server_store,
             agent_capabilities,
+            auth_status: ConnectionAuthStatus::new(),
+            supports_auth_status: false,
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -1321,6 +1352,10 @@ fn meta_terminal_auth_task(
 }
 
 impl AgentConnection for AcpConnection {
+    fn shutdown(&self) {
+        self.auth_status.disconnect();
+    }
+
     fn agent_id(&self) -> AgentId {
         self.id.clone()
     }
@@ -1607,6 +1642,11 @@ impl AgentConnection for AcpConnection {
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
         &self.auth_methods
+    }
+
+    fn auth_status(&self) -> Option<watch::Receiver<Option<acp_v2::AuthStatusResponse>>> {
+        self.supports_auth_status
+            .then(|| self.auth_status.receiver())
     }
 
     fn terminal_auth_task(
@@ -2298,6 +2338,7 @@ pub mod test_support {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            auth_status: Default::default(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -7896,6 +7937,7 @@ exit 7
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             sessions: sessions.clone(),
+            auth_status: Default::default(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: None,
@@ -8281,6 +8323,7 @@ exit 7
         let store = cx.new(|_| ElicitationStore::default());
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            auth_status: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: store.clone(),
             active_request_scopes: None,
@@ -8437,6 +8480,7 @@ exit 7
         );
         let context_for = |accepts_subagent_updates, cx: &mut gpui::TestAppContext| ClientContext {
             sessions: sessions.clone(),
+            auth_status: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             active_request_scopes: None,
@@ -8617,6 +8661,7 @@ exit 7
     async fn disconnect_cleanup_runs_once_for_both_completion_paths(cx: &mut gpui::TestAppContext) {
         let context = ClientContext {
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            auth_status: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             active_request_scopes: None,

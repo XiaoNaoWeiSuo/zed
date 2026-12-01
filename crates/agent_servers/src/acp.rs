@@ -1,3 +1,4 @@
+mod auth_status;
 mod debug_log;
 mod runtime;
 mod session_updates;
@@ -6,6 +7,7 @@ mod transport;
 mod v1;
 mod v2;
 
+use auth_status::ConnectionAuthStatus;
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
 use session_updates::{InboundSessionNotification, InboundSessionUpdate, PendingSessionUpdates};
@@ -37,7 +39,13 @@ use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, T
 use project::agent_server_store::{AgentServerCommand, AgentServerStore};
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
-use std::{cell::RefCell, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    process::ExitStatus,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 use task::SpawnInTerminal;
 use thiserror::Error;
 use util::ResultExt as _;
@@ -241,6 +249,7 @@ where
 /// Holds state needed by foreground work dispatched from background handler closures.
 struct ClientContext {
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    auth_status: Weak<ConnectionAuthStatus>,
     pending_session_updates: Option<Rc<RefCell<PendingSessionUpdates>>>,
     session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>>,
     request_elicitations: Entity<ElicitationStore>,
@@ -681,6 +690,16 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
                         notification,
                         handle_v2_complete_elicitation,
                     );
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |notification: acp_v2::AuthStatusUpdateNotification, _connection| {
+                    enqueue_notification(&dispatch_sender, notification, auth_status::update_v2);
                     Ok(())
                 }
             },

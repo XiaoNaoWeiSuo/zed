@@ -128,10 +128,7 @@ mod tests {
         use crate::acp::{connect, set_acp_beta};
         use collections::HashMap;
         use gpui::{FutureExt as _, WeakEntity};
-        use project::{
-            AgentId, Project,
-            agent_server_store::{AgentServerCommand, ResolvedAgentServerCommand},
-        };
+        use project::{AgentId, Project, agent_server_store::AgentServerCommand};
         use serde_json::json;
         use std::time::Duration;
 
@@ -190,7 +187,7 @@ done
                         connect(
                             AgentId::new("auth-status-test"),
                             project,
-                            ResolvedAgentServerCommand::without_installation_lease(command),
+                            command,
                             WeakEntity::new_invalid(),
                             None,
                             HashMap::default(),
