@@ -190,7 +190,8 @@ pub fn inspect_checkpoint_evidence(
     input: InspectToolResultInput,
     cx: &mut App,
 ) -> Task<anyhow::Result<InspectToolResultOutput>> {
-    cx.spawn(async move |cx| {
+    let session = thread.clone();
+    let operation = async move |cx: &mut gpui::AsyncApp| {
         let source = input
             .checkpoint_source
             .as_ref()
@@ -344,7 +345,8 @@ pub fn inspect_checkpoint_evidence(
             error: None,
             source_integrity: Some(integrity.into()),
         })
-    })
+    };
+    cx.spawn(async move |cx| Thread::track_project_memory_operation(&session, cx, operation).await)
 }
 
 fn result_page(text: &str, offset: usize, limit: usize) -> anyhow::Result<(String, Option<usize>)> {

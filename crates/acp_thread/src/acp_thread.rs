@@ -3599,6 +3599,9 @@ pub struct AcpThread {
     connection: Rc<dyn AgentConnection>,
     submissions: SessionSubmissions,
     activity: SessionActivity,
+    user_turn_timing: UserTurnTiming,
+    pending_user_turn_submission: Option<SubmissionId>,
+    local_user_turn_timing: bool,
     received_session_state: bool,
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
@@ -3960,6 +3963,9 @@ impl AcpThread {
                 }),
             ),
             activity: SessionActivity::default(),
+            user_turn_timing: UserTurnTiming::default(),
+            pending_user_turn_submission: None,
+            local_user_turn_timing: false,
             received_session_state: false,
             reported_usage: None,
             connection,
@@ -4273,6 +4279,27 @@ impl AcpThread {
         self.activity.duration()
     }
 
+    pub fn user_turn_timing(&self) -> UserTurnTiming {
+        self.user_turn_timing
+    }
+
+    pub fn with_local_user_turn_timing(mut self) -> Self {
+        self.local_user_turn_timing = true;
+        self
+    }
+
+    pub fn start_user_turn(&mut self, cx: &mut Context<Self>) {
+        self.user_turn_timing.start(Instant::now());
+        cx.notify();
+    }
+
+    fn finish_user_turn(&mut self, cx: &mut Context<Self>) {
+        self.pending_user_turn_submission = None;
+        if self.user_turn_timing.finish(Instant::now()) {
+            cx.notify();
+        }
+    }
+
     pub fn had_error(&self) -> bool {
         self.had_error
     }
@@ -4405,6 +4432,7 @@ impl AcpThread {
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
+        self.finish_user_turn(cx);
         let changed = self.submissions.disconnect();
         if !changed.is_empty() {
             for id in changed {
@@ -4455,6 +4483,7 @@ impl AcpThread {
     pub fn handle_session_closed(&mut self, cx: &mut Context<Self>) {
         // Close confirms stopping without inventing an Idle snapshot or ending receipts.
         self.activity.finish_close();
+        self.finish_user_turn(cx);
         self.cancel_generic_permission_requests(cx);
         self.cancel_outstanding_elicitations(cx);
         cx.notify();
@@ -4539,6 +4568,11 @@ impl AcpThread {
                     Ok(None) => SubmissionState::Cancelled,
                     Err(error) => SubmissionState::Failed(format!("{error:#}").into()),
                 };
+                if this.pending_user_turn_submission == Some(id)
+                    && matches!(&state, SubmissionState::Failed(_) | SubmissionState::Cancelled)
+                {
+                    this.finish_user_turn(cx);
+                }
                 let changed = this.submissions.settle(id, state);
                 if let Some(applied) = applied
                     && applied.send(response.is_ok()).is_err()
@@ -4572,9 +4606,17 @@ impl AcpThread {
 
     fn set_foreground_state(&mut self, state: acp_v2::StateUpdate, cx: &mut Context<Self>) {
         let previous_generation = self.activity.generation();
+        let was_in_progress = self.activity.in_progress();
+        if let acp_v2::StateUpdate::Idle(idle) = &state
+            && (was_in_progress || idle.stop_reason.is_some())
+        {
+            self.finish_user_turn(cx);
+        }
         self.activity
             .update(state, self.entries.len().saturating_sub(1));
         if self.activity.generation() != previous_generation {
+            // After activity starts, only the foreground lifecycle can end the turn.
+            self.pending_user_turn_submission = None;
             self.had_error = false;
             self.local_execution_error = None;
         }
@@ -6991,6 +7033,9 @@ impl AcpThread {
         let id = self.register_submission(message.clone().into(), cx);
         match self.submissions.transport().clone() {
             SubmissionTransport::Receipt(submissions) => {
+                if push_user_message {
+                    self.start_receipt_user_turn(id, cx);
+                }
                 let request = submissions.submit(message, cx);
                 self.track_receipt_submission(id, request, cx)
             }
@@ -7018,7 +7063,20 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) -> Submission {
         let id = self.register_submission(content.into(), cx);
+        self.start_receipt_user_turn(id, cx);
         self.track_receipt_submission(id, request.into(), cx)
+    }
+
+    fn start_receipt_user_turn(&mut self, id: SubmissionId, cx: &mut Context<Self>) {
+        // ACP receipts identify the message, but foreground state does not identify
+        // which submission it is executing. Prompts sent during activity share its turn.
+        if !self.local_user_turn_timing
+            && !self.activity.in_progress()
+            && !self.activity.observation_closed()
+        {
+            self.pending_user_turn_submission = Some(id);
+            self.start_user_turn(cx);
+        }
     }
 
     fn track_receipt_submission(
@@ -7089,7 +7147,7 @@ impl AcpThread {
             .as_ref()
             .map(|client_user_message_ids| client_user_message_ids.new_id());
 
-        self.run_turn(id, cx, async move |this, cx| {
+        self.run_turn(id, push_user_message, cx, async move |this, cx| {
             if push_user_message {
                 this.update(cx, |this, cx| {
                     this.push_entry(
@@ -7155,7 +7213,7 @@ impl AcpThread {
             }
             SubmissionTransport::Completion => {}
         }
-        self.run_turn(id, cx, async move |this, cx| {
+        self.run_turn(id, false, cx, async move |this, cx| {
             this.update(cx, |this, cx| {
                 this.connection
                     .retry(this.session_id(), cx)
@@ -7169,6 +7227,7 @@ impl AcpThread {
     fn run_turn(
         &mut self,
         id: SubmissionId,
+        starts_user_turn: bool,
         cx: &mut Context<Self>,
         f: impl 'static + AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> Result<acp_v1::PromptResponse>,
     ) -> Submission {
@@ -7184,6 +7243,9 @@ impl AcpThread {
 
         let (tx, rx) = oneshot::channel();
 
+        if starts_user_turn {
+            self.start_user_turn(cx);
+        }
         self.turn_id += 1;
         let turn_id = self.turn_id;
         // A continuation can extend the trailing entry rather than create a new one.
@@ -11946,8 +12008,13 @@ mod tests {
                     cx,
                 )
                 .expect("confirmed echo");
+            assert!(thread.user_turn_timing().started_at.is_some());
             thread.handle_connection_lost(cx);
+            let frozen = thread.user_turn_timing();
+            assert!(frozen.started_at.is_none());
+            assert!(frozen.last_duration.is_some());
             thread.handle_connection_lost(cx);
+            assert_eq!(thread.user_turn_timing(), frozen);
             assert!(!thread.has_unsettled_submissions());
             assert!(!thread.is_idle_for_retention());
             assert!(

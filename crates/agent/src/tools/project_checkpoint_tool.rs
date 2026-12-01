@@ -261,7 +261,8 @@ impl AgentTool for ProjectCheckpointTool {
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         cx.spawn(async move |cx| {
-            let result = async {
+            let thread = self.thread.clone();
+            let result = Thread::track_project_memory_operation(&thread, cx, async move |cx| {
                 let input = input.recv().await?;
                 match input.action.as_str() {
                     "create" | "update" | "save" => validate_scope(&input.scope)?,
@@ -464,7 +465,7 @@ impl AgentTool for ProjectCheckpointTool {
                     };
                     Ok(ProjectCheckpointOutput { saved: Some(saved), scopes: Vec::new(), next_offset: None, checkpoint: None, changed_since_checkpoint: Vec::new(), files_not_checked: Vec::new(), current_revision_changed: None, current_branch_changed: None, new_dirty_files: None, new_dirty_files_truncated: false, runtime_ledger, error: None })
                 }).await
-            }.await;
+            }).await;
             result.map_err(|error: anyhow::Error| ProjectCheckpointOutput { saved: None, scopes: Vec::new(), next_offset: None, checkpoint: None, changed_since_checkpoint: Vec::new(), files_not_checked: Vec::new(), current_revision_changed: None, current_branch_changed: None, new_dirty_files: None, new_dirty_files_truncated: false, runtime_ledger: RuntimeLedgerSnapshot::default(), error: Some(format!("{error:#}")) })
         })
     }

@@ -960,7 +960,8 @@ impl NativeAgent {
                 session_id.clone(),
                 prompt_capabilities_rx,
                 cx,
-            );
+            )
+            .with_local_user_turn_timing();
             acp_thread.set_draft_prompt(draft_prompt, cx);
             acp_thread.set_ui_scroll_position(scroll_position);
             acp_thread.update_token_usage(token_usage, cx);
@@ -2790,6 +2791,7 @@ impl NativeAgentConnection {
                     {
                         return Err(acp_thread::SubmissionCancelled.into());
                     }
+                    let has_new_user_message = content.is_some();
                     let (message_id, retry_action) = if let Some(content) = content {
                         let message_id = ClientUserMessageId::new();
                         let retry_action = agent.read_with(cx, |agent, cx| {
@@ -2843,6 +2845,8 @@ impl NativeAgentConnection {
                         thread.update(cx, |thread, cx| thread.prepare_local_turn(cx));
                         (message_id, retry_action)
                     };
+                    let starts_user_turn = has_new_user_message
+                        && !matches!(retry_action, Some(NativeRetryAction::Compact));
                     let (cancellation_sender, cancellation_receiver) = oneshot::channel();
                     let driver = Self::drive_execution(
                         agent.clone(),
@@ -2870,6 +2874,9 @@ impl NativeAgentConnection {
                         Ok(())
                     })??;
                     acp_thread.update(cx, |thread, cx| {
+                        if starts_user_turn {
+                            thread.start_user_turn(cx);
+                        }
                         thread.update_session_state(
                             acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
                             cx,

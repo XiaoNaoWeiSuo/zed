@@ -8,7 +8,7 @@ use agent_client_protocol::schema::v2 as acp_v2;
 use agent_settings::{AgentProfileId, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT};
 use anyhow::Result;
 use client::{Client, RefreshLlmTokenListener, UserStore};
-use collections::IndexMap;
+
 use context_server::{ContextServer, ContextServerCommand, ContextServerId};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::{FakeFs, Fs};
@@ -4350,7 +4350,7 @@ async fn test_retry_cancelled_promptly_on_new_send(cx: &mut TestAppContext) {
     // model_b should have received its completion request.
     assert_eq!(fake.pending_completions_for(&model_b).len(), 1);
 
-    // Advance the clock well past the retry delay (BASE_RETRY_DELAY = 5s).
+    // Advance the clock well past the retry delay.
     cx.executor().advance_clock(Duration::from_secs(10));
     cx.run_until_parked();
 
@@ -5567,84 +5567,77 @@ async fn test_send_no_retry_on_success(cx: &mut TestAppContext) {
     });
 }
 
+fn overloaded_completion() -> LanguageModelCompletionError {
+    LanguageModelCompletionError::from_http_status(
+        LanguageModelProviderName::new("Anthropic"),
+        http_client::StatusCode::SERVICE_UNAVAILABLE,
+        "API is overloaded".to_string(),
+        None,
+    )
+}
+
 #[gpui::test]
-async fn test_send_retry_on_error(cx: &mut TestAppContext) {
+async fn test_send_retries_before_output_and_preserves_partial_text(cx: &mut TestAppContext) {
+    use crate::thread::NativeCompletionRetryError;
+
     let ThreadTest {
         model,
         thread,
         fake,
         ..
     } = setup(cx, TestModel::Fake).await;
-
-    let mut events = thread
+    let events = thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["Hello!"], cx)
         })
         .unwrap();
     cx.run_until_parked();
-
-    fake.send_last_text(&model, "Hey,");
+    let original = fake
+        .pending_completions_for(&model)
+        .pop()
+        .expect("initial request");
     fake.send_last_error(
         &model,
-        LanguageModelCompletionError::from_http_status(
-            LanguageModelProviderName::new("Anthropic"),
-            http_client::StatusCode::SERVICE_UNAVAILABLE,
-            "Anthropic's API servers are overloaded right now".to_string(),
-            Some(Duration::from_secs(3)),
+        LanguageModelCompletionError::Other(
+            std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into(),
         ),
     );
     fake.end_last(&model);
-
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
     cx.run_until_parked();
 
-    fake.send_last_text(&model, "there!");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    let retry = fake
+        .pending_completions_for(&model)
+        .pop()
+        .expect("retry request");
+    assert_eq!(retry.messages, original.messages);
+    fake.send_last_text(&model, "Partial answer");
+    fake.send_last_error(&model, overloaded_completion());
     fake.end_last(&model);
     cx.run_until_parked();
 
-    let mut retry_events = Vec::new();
-    while let Some(Ok(event)) = events.next().await {
-        match event {
-            ThreadEvent::Retry(retry_status) => {
-                retry_events.push(retry_status);
-            }
-            ThreadEvent::Stop(..) => break,
-            _ => {}
-        }
-    }
-
-    assert_eq!(retry_events.len(), 1);
-    assert!(matches!(
-        retry_events[0],
-        acp_thread::RetryStatus { attempt: 1, .. }
-    ));
-    thread.read_with(cx, |thread, _cx| {
-        assert_eq!(
-            thread.to_markdown(),
-            indoc! {"
-                ## User
-
-                Hello!
-
-                ## Assistant
-
-                Hey,
-
-                [resume]
-
-                ## Assistant
-
-                there!
-            "}
-        )
+    let events = events.collect::<Vec<_>>().await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Ok(ThreadEvent::Retry(_))))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| matches!(
+        event.as_ref().err().and_then(|error| error.downcast_ref::<NativeCompletionRetryError>()),
+        Some(NativeCompletionRetryError::InterruptedAfterOutput(_))
+    )));
+    cx.executor().advance_clock(Duration::from_secs(30));
+    assert!(fake.pending_completions_for(&model).is_empty());
+    thread.read_with(cx, |thread, _| {
+        assert_eq!(thread.to_markdown().matches("Partial answer").count(), 1);
     });
 }
 
 #[gpui::test]
-async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
+async fn test_send_preserves_completed_tool_without_replaying_on_error(cx: &mut TestAppContext) {
     let ThreadTest {
         model,
         thread,
@@ -5683,124 +5676,140 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
     );
     fake.end_last(&model);
 
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
-    let completion = fake.pending_completions().pop().unwrap();
-    assert_eq!(
-        without_harness_context(&completion.messages[1..]),
-        vec![
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec!["Call the echo tool!".into()],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::Assistant,
-                content: vec![language_model::MessageContent::ToolUse(tool_use_1.clone())],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![language_model::MessageContent::ToolResult(
-                    LanguageModelToolResult {
-                        tool_use_id: tool_use_1.id.clone(),
-                        tool_name: tool_use_1.name.clone(),
-                        is_error: false,
-                        content: vec!["test".into()],
-                        output: Some("test".into())
-                    }
-                )],
-                cache: true,
-                reasoning_details: None,
-            },
-        ]
-    );
-
-    fake.send_last_text(&model, "Done");
-    fake.end_last(&model);
     cx.run_until_parked();
-    events.collect::<Vec<_>>().await;
-    thread.read_with(cx, |thread, _cx| {
-        assert_eq!(
-            thread.last_received_or_pending_message().as_deref(),
-            Some(&Message::Agent(AgentMessage {
-                content: vec![AgentMessageContent::Text("Done".into())],
-                tool_results: IndexMap::default(),
-                reasoning_details: None,
-            }))
-        );
-    })
+    let events = events.collect::<Vec<_>>().await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, Ok(ThreadEvent::Retry(_))))
+    );
+    assert!(events.iter().any(|event| event.is_err()));
+    assert!(fake.pending_completions_for(&model).is_empty());
+    thread.read_with(cx, |thread, _| {
+        let message = thread
+            .last_received_or_pending_message()
+            .expect("tool message");
+        let Message::Agent(message) = message.as_ref() else {
+            panic!("expected agent message")
+        };
+        let result = message
+            .tool_results
+            .get(&tool_use_1.id)
+            .expect("retained tool result");
+        assert!(!result.is_error);
+        assert_eq!(result.text_contents(), "test");
+    });
 }
 
 #[gpui::test]
-async fn test_send_max_retries_exceeded(cx: &mut TestAppContext) {
+async fn test_send_retry_groups_stop_at_deadline_during_stream(cx: &mut TestAppContext) {
+    use crate::thread::NativeCompletionRetryError;
+
     let ThreadTest {
         model,
         thread,
         fake,
         ..
     } = setup(cx, TestModel::Fake).await;
-
-    let mut events = thread
+    let events = thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["Hello!"], cx)
         })
         .unwrap();
     cx.run_until_parked();
 
-    for _ in 0..crate::thread::MAX_RETRY_ATTEMPTS + 1 {
+    for delay in [3, 3, 3, 3, 3, 15] {
+        fake.send_last_error(&model, overloaded_completion());
+        fake.end_last(&model);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(delay - 1));
+        assert!(fake.pending_completions_for(&model).is_empty());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(fake.pending_completions_for(&model).len(), 1);
+    }
+
+    // The sixth retry opened a stream, but no completion output has arrived.
+    cx.executor()
+        .advance_clock(Duration::from_secs(30 * 60 - 30));
+    cx.run_until_parked();
+    assert!(thread.read_with(cx, |thread, _| thread.is_turn_complete()));
+    fake.end_last(&model);
+    let events = events.collect::<Vec<_>>().await;
+    let attempts = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ThreadEvent::Retry(status)) => Some((status.attempt, status.duration.as_secs())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(attempts, [(1, 3), (2, 3), (3, 3), (4, 3), (5, 3), (1, 15)]);
+    assert!(events.iter().any(|event| matches!(
+        event.as_ref().err().and_then(|error| error.downcast_ref::<NativeCompletionRetryError>()),
+        Some(NativeCompletionRetryError::DeadlineExceeded)
+    )));
+}
+
+#[gpui::test]
+async fn test_send_does_not_retry_api_quota_or_authentication_errors(cx: &mut TestAppContext) {
+    use crate::thread::NativeCompletionRetryError;
+
+    let ThreadTest {
+        model,
+        thread,
+        fake,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    for (status, code) in [
+        (
+            http_client::StatusCode::TOO_MANY_REQUESTS,
+            "insufficient_quota",
+        ),
+        (http_client::StatusCode::UNAUTHORIZED, "invalid_api_key"),
+    ] {
+        let events = thread
+            .update(cx, |thread, cx| {
+                thread.send(ClientUserMessageId::new(), ["Hello!"], cx)
+            })
+            .expect("send prompt");
+        cx.run_until_parked();
         fake.send_last_error(
             &model,
-            LanguageModelCompletionError::from_http_status(
-                LanguageModelProviderName::new("Anthropic"),
-                http_client::StatusCode::SERVICE_UNAVAILABLE,
-                "Anthropic's API servers are overloaded right now".to_string(),
-                Some(Duration::from_secs(3)),
-            ),
+            LanguageModelCompletionError::ProviderRejection {
+                provider: LanguageModelProviderName::new("test"),
+                status: Some(status),
+                code: Some(code.into()),
+                message: code.into(),
+                retry_after: Some(Duration::from_secs(3)),
+                category: ProviderErrorCategory::from_http_status(status, code),
+            },
         );
         fake.end_last(&model);
-        cx.executor()
-            .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-                3,
-            )));
         cx.run_until_parked();
-    }
-
-    let mut errors = Vec::new();
-    let mut retry_events = Vec::new();
-    while let Some(event) = events.next().await {
-        match event {
-            Ok(ThreadEvent::Retry(retry_status)) => {
-                retry_events.push(retry_status);
-            }
-            Ok(ThreadEvent::Stop(..)) => break,
-            Err(error) => errors.push(error),
-            _ => {}
+        assert!(thread.read_with(cx, |thread, _| thread.is_turn_complete()));
+        let events = events.collect::<Vec<_>>().await;
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, Ok(ThreadEvent::Retry(_))))
+        );
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("turn error");
+        if status == http_client::StatusCode::TOO_MANY_REQUESTS {
+            assert!(matches!(
+                error.downcast_ref::<NativeCompletionRetryError>(),
+                Some(NativeCompletionRetryError::QuotaExhausted(_))
+            ));
+        } else {
+            assert!(
+                error
+                    .downcast_ref::<LanguageModelCompletionError>()
+                    .is_some()
+            );
         }
     }
-
-    assert_eq!(
-        retry_events.len(),
-        crate::thread::MAX_RETRY_ATTEMPTS as usize
-    );
-    for i in 0..crate::thread::MAX_RETRY_ATTEMPTS as usize {
-        assert_eq!(retry_events[i].attempt, i + 1);
-    }
-    assert_eq!(errors.len(), 1);
-    let error = errors[0]
-        .downcast_ref::<LanguageModelCompletionError>()
-        .unwrap();
-    assert!(matches!(
-        error,
-        LanguageModelCompletionError::ProviderRejection {
-            category: ProviderErrorCategory::Overloaded,
-            ..
-        }
-    ));
 }
 
 #[gpui::test]
@@ -5821,7 +5830,7 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
         thread.add_tool(StreamingEchoTool::new());
     });
 
-    let _events = thread
+    let events = thread
         .update(cx, |thread, cx| {
             thread.send(
                 ClientUserMessageId::new(),
@@ -5863,56 +5872,30 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
     );
     fake.end_last(&model);
 
-    // Advance past the retry delay so run_turn_internal retries.
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            5,
-        )));
     cx.run_until_parked();
-
-    // The retry request should contain the streaming tool's error result,
-    // proving the tool terminated and its result was forwarded.
-    let completion = fake.pending_completions().pop().expect("No running turn");
-    let mut completed_tool_use = tool_use.clone();
-    completed_tool_use.is_input_complete = true;
-    assert_eq!(
-        without_harness_context(&completion.messages[1..]),
-        vec![
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec!["Use the streaming_echo tool".into()],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::Assistant,
-                content: vec![language_model::MessageContent::ToolUse(
-                    completed_tool_use.clone()
-                )],
-                cache: false,
-                reasoning_details: None,
-            },
-            LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![language_model::MessageContent::ToolResult(
-                    LanguageModelToolResult {
-                        tool_use_id: tool_use.id.clone(),
-                        tool_name: tool_use.name,
-                        is_error: true,
-                        content: vec!["tool input was not fully received".into(),],
-                        output: Some("tool input was not fully received".into()),
-                    }
-                )],
-                cache: true,
-                reasoning_details: None,
-            },
-        ]
+    assert!(thread.read_with(cx, |thread, _| thread.is_turn_complete()));
+    let events = events.collect::<Vec<_>>().await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, Ok(ThreadEvent::Retry(_))))
     );
+    assert!(fake.pending_completions_for(&model).is_empty());
 
-    // Finish the retry round so the turn completes cleanly.
-    fake.send_last_text(&model, "Done");
-    fake.end_last(&model);
-    cx.run_until_parked();
+    thread.read_with(cx, |thread, _| {
+        let message = thread
+            .last_received_or_pending_message()
+            .expect("tool message");
+        let Message::Agent(message) = message.as_ref() else {
+            panic!("expected agent message")
+        };
+        let result = message
+            .tool_results
+            .get(&tool_use.id)
+            .expect("retained tool result");
+        assert!(result.is_error);
+        assert_eq!(result.text_contents(), "tool input was not fully received");
+    });
 
     thread.read_with(cx, |thread, _cx| {
         assert!(

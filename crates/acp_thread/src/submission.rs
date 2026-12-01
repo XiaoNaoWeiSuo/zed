@@ -365,6 +365,59 @@ impl ForegroundActivity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserTurnTiming {
+    pub started_at: Option<Instant>,
+    pub last_duration: Option<Duration>,
+    pub last_finished_at: Option<Instant>,
+}
+
+impl UserTurnTiming {
+    pub fn elapsed(&self, now: Instant) -> Option<Duration> {
+        self.started_at
+            .map(|started_at| now.saturating_duration_since(started_at))
+            .or(self.last_duration)
+    }
+
+    pub(crate) fn start(&mut self, now: Instant) {
+        self.started_at = Some(now);
+    }
+
+    pub fn finish(&mut self, now: Instant) -> bool {
+        let Some(started_at) = self.started_at.take() else {
+            return false;
+        };
+        self.last_duration = Some(now.saturating_duration_since(started_at));
+        self.last_finished_at = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn user_turn_timing_freezes_and_restarts() {
+    let start = Instant::now();
+    let mut timing = UserTurnTiming::default();
+    assert_eq!(timing.elapsed(start), None);
+
+    timing.start(start);
+    assert_eq!(
+        timing.elapsed(start + Duration::from_millis(250)),
+        Some(Duration::from_millis(250))
+    );
+    assert!(timing.finish(start + Duration::from_secs(1)));
+    assert!(!timing.finish(start + Duration::from_secs(2)));
+    assert_eq!(
+        timing.elapsed(start + Duration::from_secs(2)),
+        Some(Duration::from_secs(1))
+    );
+
+    let next_start = start + Duration::from_secs(3);
+    timing.start(next_start);
+    assert_eq!(timing.elapsed(next_start), Some(Duration::ZERO));
+    assert_eq!(timing.last_duration, Some(Duration::from_secs(1)));
+}
+
 pub(crate) struct SessionActivity {
     state: Option<acp_v2::StateUpdate>,
     generation: u64,
