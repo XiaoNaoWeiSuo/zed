@@ -194,6 +194,66 @@ impl SubagentCardState {
         }
     }
 
+    /// Builds the card for a subagent tool call. Once the call has finished, a subagent that
+    /// recorded an outcome for the call's run (as native subagents do) shows that outcome.
+    /// Calls saved before outcomes were recorded, and subagents of agents that don't report
+    /// state, show the tool call's status.
+    ///
+    /// Retrying the subagent from its own view continues the call's run past the end recorded
+    /// when the call finished, up to the next message sent to the subagent, so the card covers
+    /// the retry's entries and shows its state.
+    pub(crate) fn for_subagent_tool_call(
+        tool_call: &ToolCall,
+        subagent: Option<&AcpThread>,
+        cx: &App,
+    ) -> Self {
+        let card = Self::from_tool_call(tool_call, cx);
+        let Some(SubagentEntries { start, end }) = card.entries else {
+            return card;
+        };
+        let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())
+        else {
+            return card;
+        };
+        let next_run_start = end.and_then(|end| {
+            subagent
+                .entries()
+                .iter()
+                .enumerate()
+                .skip(end.saturating_add(1))
+                .find_map(|(ix, entry)| {
+                    matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(ix)
+                })
+        });
+        let end = end
+            .unwrap_or_else(|| subagent.entries().len().saturating_sub(1))
+            .max(start);
+        // Native spawn_agent calls can be marked Completed as soon as the child
+        // session is created. An open-ended session range means that the child
+        // has not reported its result yet, so use its live state while active.
+        let retry_state = subagent
+            .foreground_state()
+            .filter(|_| next_run_start.is_none() && subagent.foreground_activity().is_active());
+        let Some(outcome) = retry_state.or_else(|| subagent.subagent_outcome_between(start, end))
+        else {
+            return card;
+        };
+        let (status, error) = SubagentStatus::from_reported_state(Some(outcome));
+        let can_cancel = subagent
+            .subagent_association()
+            .is_some_and(|association| association.can_cancel);
+        Self {
+            status,
+            error,
+            can_stop: status == SubagentStatus::Running && can_cancel,
+            entries: Some(SubagentEntries {
+                start,
+                end: Some(end),
+            }),
+            ..card
+        }
+    }
+
     pub(crate) fn title(&self, thread_title: Option<SharedString>) -> SharedString {
         let label = self.label.clone();
         let title = if self.label_wins {
