@@ -40,7 +40,7 @@ use language_model::{
     FastModeConfirmation, LanguageModel, LanguageModelEffortLevel, LanguageModelId,
     LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, Speed,
 };
-use picker::{Picker, PickerDelegate, popover_menu::PickerPopoverMenu};
+use picker::{Picker, PickerDelegate};
 use project::ResolvedPath;
 use settings::{update_settings_file, update_settings_file_with_completion};
 use ui::{
@@ -642,6 +642,12 @@ struct RunningTaskRow {
     target: RunningTaskTarget,
 }
 
+#[derive(Default)]
+struct RunningTasksMenu {
+    picker: Option<Entity<Picker<RunningTasksDelegate>>>,
+    handle: PopoverMenuHandle<Picker<RunningTasksDelegate>>,
+}
+
 struct RunningTasksDelegate {
     rows: Vec<RunningTaskRow>,
     matches: Vec<RunningTaskRow>,
@@ -793,7 +799,7 @@ impl PickerDelegate for RunningTasksDelegate {
     }
 
     fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
-        "Find a running terminal or subagent…".into()
+        "Find a running task…".into()
     }
 
     fn update_matches(
@@ -969,9 +975,9 @@ pub struct ThreadView {
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
-    running_tasks_picker: Option<Entity<Picker<RunningTasksDelegate>>>,
-    running_tasks_menu_handle: PopoverMenuHandle<Picker<RunningTasksDelegate>>,
-    running_tasks_refresh_task: Option<Task<()>>,
+    running_terminals_menu: RunningTasksMenu,
+    running_subagents_menu: RunningTasksMenu,
+    running_tasks_refresh_task: Option<(gpui::AnyWindowHandle, Task<()>)>,
     pub project: WeakEntity<Project>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Cloned from the parent `ConversationView` so the cache is shared and the
@@ -1212,6 +1218,9 @@ impl ThreadView {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
+        agent::run_metrics::AgentRunMetrics::global(cx).update(cx, |metrics, cx| {
+            metrics.observe_user_turns(&thread, cx);
+        });
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |this, _, cx| {
             if AgentSettings::get_global(cx).message_detail == settings::AgentMessageDetail::Compact
@@ -1568,8 +1577,8 @@ impl ThreadView {
             add_context_menu_handle: PopoverMenuHandle::default(),
             thinking_effort_menu_handle: PopoverMenuHandle::default(),
             fast_mode_menu_handle: PopoverMenuHandle::default(),
-            running_tasks_picker: None,
-            running_tasks_menu_handle: PopoverMenuHandle::default(),
+            running_terminals_menu: RunningTasksMenu::default(),
+            running_subagents_menu: RunningTasksMenu::default(),
             running_tasks_refresh_task: None,
             project,
             code_span_resolver,
@@ -1821,64 +1830,37 @@ impl ThreadView {
         rows
     }
 
-    pub(crate) fn render_running_tasks(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.running_tasks_refresh_task.is_none() {
-            self.running_tasks_refresh_task = Some(cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    if this
-                        .update_in(cx, |this, window, cx| {
-                            let rows = this.running_task_rows(cx);
-                            let mut changed = false;
-                            if let Some(picker) = &this.running_tasks_picker {
-                                picker.update(cx, |picker, cx| {
-                                    if !picker
-                                        .delegate
-                                        .rows
-                                        .iter()
-                                        .map(|row| (&row.id, &row.label, &row.owner))
-                                        .eq(rows
-                                            .iter()
-                                            .map(|row| (&row.id, &row.label, &row.owner)))
-                                    {
-                                        changed = true;
-                                        picker.delegate.rows = rows;
-                                        picker.refresh(window, cx);
-                                    }
-                                });
-                            }
-                            if changed {
-                                cx.notify();
-                                if let Some(workspace) = this.workspace.upgrade()
-                                    && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-                                {
-                                    panel.update(cx, |_, cx| cx.notify());
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+    fn refresh_running_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (terminals, subagents): (Vec<_>, Vec<_>) = self
+            .running_task_rows(cx)
+            .into_iter()
+            .partition(|row| matches!(row.target, RunningTaskTarget::Terminal(_)));
+        let mut changed = false;
+        for (menu, rows) in [
+            (&mut self.running_terminals_menu, terminals),
+            (&mut self.running_subagents_menu, subagents),
+        ] {
+            if rows.is_empty() {
+                if menu.picker.take().is_some() {
+                    menu.handle.hide(cx);
+                    menu.handle = PopoverMenuHandle::default();
+                    changed = true;
                 }
-            }));
-        }
-        let rows = self.running_task_rows(cx);
-        let terminals = rows
-            .iter()
-            .filter(|row| matches!(row.target, RunningTaskTarget::Terminal(_)))
-            .count();
-        let subagents = rows.len().saturating_sub(terminals);
-        let picker = self
-            .running_tasks_picker
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
+            } else if let Some(picker) = &menu.picker {
+                let current_rows = &picker.read(cx).delegate.rows;
+                if !current_rows
+                    .iter()
+                    .map(|row| (&row.id, &row.label, &row.owner))
+                    .eq(rows.iter().map(|row| (&row.id, &row.label, &row.owner)))
+                {
+                    picker.update(cx, |picker, cx| {
+                        picker.delegate.rows = rows;
+                        picker.refresh(window, cx);
+                    });
+                    changed = true;
+                }
+            } else {
+                menu.picker = Some(cx.new(|cx| {
                     Picker::list(
                         RunningTasksDelegate {
                             matches: rows.clone(),
@@ -1893,78 +1875,102 @@ impl ThreadView {
                         window,
                         cx,
                     )
+                    .popover()
                     .show_scrollbar(true)
                     .initial_width(rems(24.))
-                })
-            })
-            .clone();
-        let deployed = self.running_tasks_menu_handle.is_deployed();
-        let status_color = if deployed {
-            Color::Accent
-        } else {
-            Color::Muted
-        };
-        let terminal_chip = h_flex()
-            .id("running-terminals")
-            .gap_0p5()
-            .cursor_pointer()
-            .tooltip(Tooltip::text("Running terminals"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.running_tasks_menu_handle.toggle(window, cx);
-            }))
-            .child(
-                Icon::new(IconName::Terminal)
-                    .size(IconSize::XSmall)
-                    .color(status_color),
-            )
-            .child(
-                Label::new(terminals.to_string())
-                    .size(LabelSize::Small)
-                    .color(status_color),
-            );
-        let subagent_chip = h_flex()
-            .id("running-subagents")
-            .gap_0p5()
-            .cursor_pointer()
-            .tooltip(Tooltip::text("Running subagents"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.running_tasks_menu_handle.toggle(window, cx);
-            }))
-            .child(
-                Icon::new(IconName::Agent)
-                    .size(IconSize::XSmall)
-                    .color(status_color),
-            )
-            .child(
-                Label::new(subagents.to_string())
-                    .size(LabelSize::Small)
-                    .color(status_color),
-            );
-        h_flex()
-            .gap_1()
-            .child(terminal_chip)
-            .child(subagent_chip)
-            .child(
-                PickerPopoverMenu::new(
-                    picker,
-                    IconButton::new(
-                        "running-tasks",
-                        if deployed {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        },
+                }));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn render_running_tasks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let window_handle = window.window_handle();
+        if self
+            .running_tasks_refresh_task
+            .as_ref()
+            .is_none_or(|(host, _)| *host != window_handle)
+        {
+            self.running_terminals_menu = RunningTasksMenu::default();
+            self.running_subagents_menu = RunningTasksMenu::default();
+            self.refresh_running_tasks(window, cx);
+            self.running_tasks_refresh_task = Some((
+                window_handle,
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        if this
+                            .update_in(cx, |this, window, cx| {
+                                if this.refresh_running_tasks(window, cx) {
+                                    cx.notify();
+                                    window.refresh();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }),
+            ));
+        }
+        if self.running_terminals_menu.picker.is_none()
+            && self.running_subagents_menu.picker.is_none()
+        {
+            return None;
+        }
+
+        let buttons = [
+            (
+                &self.running_terminals_menu,
+                "running-terminals",
+                IconName::Terminal,
+                "Running terminals",
+            ),
+            (
+                &self.running_subagents_menu,
+                "running-subagents",
+                IconName::Agent,
+                "Running subagents",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(menu, id, icon, label)| {
+            let picker = menu.picker.clone()?;
+            let count = picker.read(cx).delegate.rows.len().to_string();
+            let color = if menu.handle.is_deployed() {
+                Color::Accent
+            } else {
+                Color::Muted
+            };
+            Some(
+                PopoverMenu::new((id, picker.entity_id()))
+                    .menu(move |_, _| Some(picker.clone()))
+                    .with_handle(menu.handle.clone())
+                    .trigger_with_tooltip(
+                        Button::new(id, count.clone())
+                            .aria_label(label)
+                            .aria_value(count)
+                            .aria_expanded(menu.handle.is_deployed())
+                            .tab_index(0isize)
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .color(color)
+                            .start_icon(Icon::new(icon).size(IconSize::XSmall).color(color)),
+                        Tooltip::text(label),
                     )
-                    .icon_size(IconSize::XSmall)
-                    .icon_color(Color::Muted),
-                    Tooltip::text("Running Terminals and Subagents"),
-                    gpui::Anchor::TopRight,
-                    cx,
-                )
-                .with_handle(self.running_tasks_menu_handle.clone())
-                .render(window, cx),
+                    .anchor(gpui::Anchor::TopRight)
+                    .offset(gpui::point(px(0.), px(-2.))),
             )
-            .into_any_element()
+        });
+        Some(h_flex().gap_1().children(buttons).into_any_element())
     }
 
     /// Resolves the message editor's contents into content blocks. For profiles
@@ -2152,43 +2158,39 @@ impl ThreadView {
             return;
         };
 
-        let open_task = if split {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.split_path(project_path, window, cx)
-                })
-                .log_err()
-        } else {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.open_path(project_path, None, true, window, cx)
-                })
-                .log_err()
-        };
-
-        let Some(open_task) = open_task else {
-            return;
-        };
-
-        window
-            .spawn(cx, async move |cx| {
-                let item = open_task.await?;
-                let Some(editor) = item.downcast::<Editor>() else {
-                    return anyhow::Ok(());
-                };
-                editor.update_in(cx, |editor, window, cx| {
-                    editor.change_selections(
-                        SelectionEffects::scroll(Autoscroll::center()),
-                        window,
-                        cx,
-                        |selections| {
-                            selections.select_ranges([position..position]);
-                        },
-                    );
-                })?;
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+        crate::companion_window::with_workspace_window(
+            &self.workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
+                let open_task = workspace.update(cx, |workspace, cx| {
+                    if split {
+                        workspace.split_path(project_path, window, cx)
+                    } else {
+                        workspace.open_path(project_path, None, true, window, cx)
+                    }
+                });
+                window
+                    .spawn(cx, async move |cx| {
+                        let item = open_task.await?;
+                        let Some(editor) = item.downcast::<Editor>() else {
+                            return anyhow::Ok(());
+                        };
+                        editor.update_in(cx, |editor, window, cx| {
+                            editor.change_selections(
+                                SelectionEffects::scroll(Autoscroll::center()),
+                                window,
+                                cx,
+                                |selections| {
+                                    selections.select_ranges([position..position]);
+                                },
+                            );
+                        })?;
+                        anyhow::Ok(())
+                    })
+                    .detach_and_log_err(cx);
+            },
+        );
     }
 
     // turns
@@ -3258,15 +3260,21 @@ impl ThreadView {
         })
     }
 
-    pub fn retry_generation(&mut self, cx: &mut Context<Self>) {
-        self.thread_error.take();
+    fn can_start_retry(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        !self.is_loading_contents
+            && thread.foreground_activity() == ForegroundActivity::Idle
+            && !thread.has_unsettled_submissions()
+            && thread.can_retry(cx)
+    }
 
-        let thread = &self.thread;
-        if !thread.read(cx).can_retry(cx) {
+    pub fn retry_generation(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start_retry(cx) {
             return;
         }
+        self.thread_error.take();
 
-        let task = thread.update(cx, |thread, cx| thread.retry(cx));
+        let task = self.thread.update(cx, |thread, cx| thread.retry(cx));
         let submission_id = task.id;
         self.current_submission = Some(submission_id);
         cx.emit(AcpThreadViewEvent::Interacted);
@@ -4371,15 +4379,19 @@ impl ThreadView {
     ) {
         let thread = &self.thread;
 
-        let Some(diff) =
-            AgentDiffPane::deploy(thread.clone(), self.workspace.clone(), window, cx).log_err()
-        else {
-            return;
-        };
-
-        diff.update(cx, |diff, cx| {
-            diff.move_to_path(PathKey::for_buffer(buffer, cx), window, cx)
-        })
+        crate::companion_window::with_workspace_window(
+            &self.workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
+                let diff = workspace.update(cx, |workspace, cx| {
+                    AgentDiffPane::deploy_in_workspace(thread.clone(), workspace, window, cx)
+                });
+                diff.update(cx, |diff, cx| {
+                    diff.move_to_path(PathKey::for_buffer(buffer, cx), window, cx);
+                });
+            },
+        );
     }
 
     // thread stuff
@@ -6268,22 +6280,77 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub(crate) fn render_project_memory_button(
+        view: &Entity<Self>,
+        cx: &App,
+    ) -> Option<IconButton> {
+        let state = view.read(cx);
+        let (icon, color, tooltip) = state.render_project_checkpoint_status(cx)?;
+        let view = view.downgrade();
+        Some(
+            IconButton::new("project-memory-status", icon)
+                .icon_size(IconSize::Small)
+                .icon_color(color)
+                .toggle_state(state.checkpoint_card_visible)
+                .selected_icon_color(color)
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(move |_, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| view.toggle_project_checkpoint(cx));
+                    }
+                }),
+        )
+    }
+
+    fn project_memory_entries(thread: &agent::Thread) -> Vec<serde_json::Value> {
+        thread
+            .project_checkpoint_context()
+            .map_or_else(Vec::new, |context| {
+                serde_json::from_str(context)
+                    .unwrap_or_else(|_| vec![serde_json::json!({"checkpoint_unavailable": true})])
+            })
+    }
+
+    fn project_memory_presentation(
+        activity: agent::ProjectMemoryActivity,
+        entries: &[serde_json::Value],
+    ) -> (IconName, Color, Option<&'static str>) {
+        match activity {
+            agent::ProjectMemoryActivity::Working => {
+                (IconName::DatabaseZap, Color::Info, Some("Working…"))
+            }
+            agent::ProjectMemoryActivity::Failed => {
+                (IconName::Warning, Color::Error, Some("Operation failed"))
+            }
+            agent::ProjectMemoryActivity::Idle
+                if entries.iter().any(|entry| {
+                    entry
+                        .get("checkpoint_unavailable")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                }) =>
+            {
+                (IconName::Warning, Color::Warning, Some("Needs review"))
+            }
+            agent::ProjectMemoryActivity::Idle => (IconName::DatabaseZap, Color::Muted, None),
+        }
+    }
+
     pub(crate) fn render_project_checkpoint_status(
         &self,
         cx: &App,
-    ) -> Option<(IconName, SharedString)> {
+    ) -> Option<(IconName, Color, SharedString)> {
         let native_thread = self.as_native_thread(cx)?;
-        let context = native_thread.read(cx).project_checkpoint_context()?;
-        let entries: Vec<serde_json::Value> = serde_json::from_str(context).ok()?;
-        if entries.is_empty() {
+        let thread = native_thread.read(cx);
+        let activity = thread.project_memory_activity();
+        let entries = Self::project_memory_entries(thread);
+        if entries.is_empty()
+            && activity == agent::ProjectMemoryActivity::Idle
+            && !self.checkpoint_card_visible
+        {
             return None;
         }
-        let unavailable = entries.iter().any(|entry| {
-            entry
-                .get("checkpoint_unavailable")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        });
+        let (icon, color, status) = Self::project_memory_presentation(activity, &entries);
         let scope_count = entries
             .iter()
             .filter_map(|entry| {
@@ -6298,21 +6365,16 @@ impl ThreadView {
                     })
             })
             .sum::<u64>();
-        let detail = if unavailable {
-            "Project memory needs review".into()
+        let detail = if let Some(status) = status {
+            format!("Project memory · {status}").into()
         } else if scope_count > 0 {
-            format!("Project memory enabled · {scope_count} other saved scopes").into()
+            format!("Project memory · {scope_count} other saved scopes").into()
+        } else if entries.is_empty() {
+            "Project memory · No saved session state".into()
         } else {
-            "Project memory enabled · saved session state available".into()
+            "Project memory · Saved session state available".into()
         };
-        Some((
-            if unavailable {
-                IconName::Warning
-            } else {
-                IconName::DatabaseZap
-            },
-            detail,
-        ))
+        Some((icon, color, detail))
     }
 
     fn checkpoint_age_label(created_at: &str) -> Option<String> {
@@ -6332,20 +6394,11 @@ impl ThreadView {
             return None;
         }
         let native_thread = self.as_native_thread(cx)?;
-        let context = native_thread.read(cx).project_checkpoint_context()?;
-        let entries: Vec<serde_json::Value> = serde_json::from_str(context)
-            .unwrap_or_else(|_| vec![serde_json::json!({"checkpoint_unavailable": true})]);
-        if entries.is_empty() {
-            return None;
-        }
-        let unavailable = entries.iter().any(|entry| {
-            entry
-                .get("checkpoint_unavailable")
-                .and_then(|value| value.as_bool())
-                == Some(true)
-        });
-        let goal_paused = native_thread
-            .read(cx)
+        let thread = native_thread.read(cx);
+        let entries = Self::project_memory_entries(thread);
+        let (icon, color, status) =
+            Self::project_memory_presentation(thread.project_memory_activity(), &entries);
+        let goal_paused = thread
             .goal()
             .is_some_and(|goal| goal.status == agent::ThreadGoalStatus::Paused);
         let mut sections: Vec<(String, Vec<String>)> = Vec::new();
@@ -6655,10 +6708,12 @@ impl ThreadView {
         {
             summary.push(age);
         }
-        let summary = if summary.is_empty() {
-            "Saved session state".into()
-        } else {
+        let summary = if !summary.is_empty() {
             summary.join(" · ")
+        } else if entries.is_empty() {
+            "No saved session state".into()
+        } else {
+            "Saved session state".into()
         };
         Some(
             v_flex()
@@ -6668,11 +6723,16 @@ impl ThreadView {
                 .max_w_full()
                 .max_h(px(320.))
                 .overflow_hidden()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().colors().border)
-                .bg(cx.theme().colors().editor_background)
-                .shadow_md()
+                .elevation_2(cx)
+                .when_some(status, |card, _| {
+                    let theme = cx.theme().status();
+                    let border = match color {
+                        Color::Info => theme.info_border,
+                        Color::Error => theme.error_border,
+                        _ => theme.warning_border,
+                    };
+                    card.border_color(border)
+                })
                 .child(
                     h_flex()
                         .id("toggle-project-checkpoint")
@@ -6680,16 +6740,8 @@ impl ThreadView {
                         .px_3()
                         .py_2()
                         .gap_1()
-                        .child(
-                            Icon::new(IconName::DatabaseZap)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new("Project memory")
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
+                        .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                        .child(Label::new("Project memory").size(LabelSize::Small))
                         .child(
                             div().flex_1().min_w_0().child(
                                 Label::new(summary)
@@ -6698,21 +6750,8 @@ impl ThreadView {
                                     .truncate(),
                             ),
                         )
-                        .when(unavailable, |header| {
-                            header.child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Icon::new(IconName::Warning)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Warning),
-                                    )
-                                    .child(
-                                        Label::new("Needs review")
-                                            .size(LabelSize::Small)
-                                            .color(Color::Warning),
-                                    ),
-                            )
+                        .when_some(status, |header, status| {
+                            header.child(Label::new(status).size(LabelSize::Small).color(color))
                         })
                         .child(
                             IconButton::new("close-project-memory", IconName::Close)
@@ -6724,6 +6763,7 @@ impl ThreadView {
                                 })),
                         ),
                 )
+                .child(Divider::horizontal())
                 .child(
                     v_flex()
                         .id("project-checkpoint-details")
@@ -6731,9 +6771,6 @@ impl ThreadView {
                         .max_h(px(280.))
                         .overflow_y_scroll()
                         .gap_3()
-                        .border_b_1()
-                        .border_color(cx.theme().colors().border)
-                        .bg(cx.theme().colors().editor_background)
                         .px_3()
                         .py_2()
                         .children(sections.into_iter().map(|(title, items)| {
@@ -6762,7 +6799,7 @@ impl ThreadView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(cx.theme().colors().text)
+                                                    .text_color(Color::Default.color(cx))
                                                     .child(item),
                                             )
                                     }))
@@ -8115,6 +8152,34 @@ impl ThreadView {
             .anchor(gpui::Anchor::BottomLeft)
     }
 
+    fn can_resume_from_composer(&self, cx: &App) -> bool {
+        let message_editor = self.message_editor.read(cx);
+        if !message_editor.is_empty(cx) || message_editor.editor().read(cx).read_only(cx) {
+            return false;
+        }
+
+        let thread = self.thread.read(cx);
+
+        // The ACP session retains the stop reason even if the composer is recreated.
+        let Some(acp_v2::StateUpdate::Idle(idle)) = thread.foreground_state() else {
+            return false;
+        };
+        let interrupted = match &idle.stop_reason {
+            Some(acp_v2::StopReason::Cancelled) => true,
+            Some(acp_v2::StopReason::Error(_)) => thread
+                .local_execution_error()
+                .is_some_and(|error| agent::Thread::is_resumable_completion_error(error)),
+            _ => false,
+        };
+        interrupted
+            && thread.entries().iter().rev().any(|entry| {
+                entry
+                    .user_message()
+                    .is_some_and(|message| !message.is_optimistic)
+            })
+            && self.can_start_retry(cx)
+    }
+
     fn render_send_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let message_editor = self.message_editor.read(cx);
         let is_editor_empty = message_editor.is_empty(cx);
@@ -8146,6 +8211,18 @@ impl ThreadView {
                     )
                 })
                 .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
+                .into_any_element()
+        } else if is_editor_empty && self.can_resume_from_composer(cx) {
+            IconButton::new("resume-generation", IconName::PlayFilled)
+                .style(ButtonStyle::Filled)
+                .icon_color(Color::Accent)
+                .aria_label("Continue Generation")
+                .tooltip(Tooltip::text("Continue Generation"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.can_resume_from_composer(cx) {
+                        this.retry_generation(cx);
+                    }
+                }))
                 .into_any_element()
         } else {
             let send_icon = if is_generating {
@@ -8827,6 +8904,17 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    fn can_fold_compact_entries(&self, cx: &App) -> bool {
+        AgentSettings::get_global(cx).message_detail == settings::AgentMessageDetail::Compact
+            && !self.thread_search_visible
+            && self
+                .conversation
+                .read(cx)
+                .permission_requests
+                .get(&self.session_id)
+                .is_none_or(|requests| requests.is_empty())
+    }
+
     pub(super) fn completed_tool_group(
         entries: &[AgentThreadEntry],
         index: usize,
@@ -8838,10 +8926,19 @@ impl ThreadView {
                 && call.terminals().all(|terminal| terminal.read(cx).output().is_none_or(|output|
                     output.exit_status.exit_code.is_none_or(|code| code == 0) && output.exit_status.signal.is_none())))
         };
-        let eligible = |index: usize| {
-            entries.get(index).is_some_and(|entry| is_completed_tool(entry) || matches!(entry,
-                AgentThreadEntry::AssistantMessage(message) if !message.is_subagent_output && !message.indented
-                    && !message.chunks.is_empty() && message.chunks.iter().all(|chunk| chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity)))
+        let eligible = |index: usize| match entries.get(index) {
+            Some(AgentThreadEntry::AssistantMessage(message)) => {
+                !message.is_subagent_output
+                    && !message.indented
+                    && !message.chunks.is_empty()
+                    && message.chunks.iter().all(|chunk| {
+                        matches!(chunk, AssistantMessageChunk::Message { block, .. }
+                            if chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity
+                                && block.visible_content(cx))
+                    })
+            }
+            Some(entry) => is_completed_tool(entry),
+            None => false,
         };
         if !eligible(index) {
             return None;
@@ -8872,16 +8969,8 @@ impl ThreadView {
             )
         };
 
-        let compacted_history = (AgentSettings::get_global(cx).message_detail
-            == settings::AgentMessageDetail::Compact
-            && !self.thread_search_visible
-            && self.as_native_thread(cx).is_some()
-            && self
-                .conversation
-                .read(cx)
-                .permission_requests
-                .get(&self.session_id)
-                .is_none_or(|requests| requests.is_empty()))
+        let compacted_history = (self.can_fold_compact_entries(cx)
+            && self.as_native_thread(cx).is_some())
         .then(|| {
             self.thread.read(cx).entries().iter().rposition(|entry| {
                 matches!(entry, AgentThreadEntry::ContextCompaction(compaction)
@@ -8903,18 +8992,20 @@ impl ThreadView {
                 if compacted_history.is_some_and(|boundary| index < boundary) {
                     return Empty.into_any_element();
                 }
-                let entries = this.thread.read(cx).entries();
+                let thread = this.thread.read(cx);
+                let entries = thread.entries();
                 if let Some(entry) = entries.get(index) {
-                    let grouping = AgentSettings::get_global(cx).message_detail
-                        == settings::AgentMessageDetail::Compact
-                        && !this.thread_search_visible
-                        && this
-                            .conversation
-                            .read(cx)
-                            .permission_requests
-                            .get(&this.session_id)
-                            .is_none_or(|requests| requests.is_empty());
-                    if grouping && let Some(range) = Self::completed_tool_group(entries, index, cx)
+                    let groupable_entries = match entries.split_last() {
+                        Some((AgentThreadEntry::AssistantMessage(_), previous))
+                            if thread.status() == ThreadStatus::Generating =>
+                        {
+                            previous
+                        }
+                        _ => entries,
+                    };
+                    if this.can_fold_compact_entries(cx)
+                        && let Some(range) =
+                            Self::completed_tool_group(groupable_entries, index, cx)
                     {
                         if index != range.start {
                             return Empty.into_any_element();
@@ -8951,19 +9042,15 @@ impl ThreadView {
                             acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
                             _ => IconName::ToolHammer,
                         };
-                        let header = Button::new(
+                        let header = Self::message_disclosure(
                             ("tool-group", index),
                             format!(
                                 "Tool activity · {count} {}",
                                 if count == 1 { "call" } else { "calls" }
                             ),
+                            group_icon,
+                            expanded,
                         )
-                        .start_icon(
-                            Icon::new(group_icon)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .label_size(LabelSize::Small)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.entry_view_state
                                 .update(cx, |state, _| state.toggle_tool_group(id.clone()));
@@ -8980,13 +9067,17 @@ impl ThreadView {
                             for (entry_index, entry) in
                                 entries.iter().enumerate().take(range.end).skip(range.start)
                             {
-                                group = group.child(this.render_entry(
-                                    entry_index,
-                                    entries.len(),
-                                    entry,
-                                    window,
-                                    cx,
-                                ));
+                                group =
+                                    group.child(div().id(("grouped-entry", entry_index)).child(
+                                        this.render_entry_with_activity(
+                                            entry_index,
+                                            entries.len(),
+                                            entry,
+                                            true,
+                                            window,
+                                            cx,
+                                        ),
+                                    ));
                             }
                         }
                         return centered_container(group.into_any_element()).into_any_element();
@@ -9012,6 +9103,18 @@ impl ThreadView {
         entry_ix: usize,
         total_entries: usize,
         entry: &AgentThreadEntry,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.render_entry_with_activity(entry_ix, total_entries, entry, false, window, cx)
+    }
+
+    fn render_entry_with_activity(
+        &self,
+        entry_ix: usize,
+        total_entries: usize,
+        entry: &AgentThreadEntry,
+        show_grouped_activity: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -9082,18 +9185,14 @@ impl ThreadView {
                         div()
                             .relative()
                             .child(
-                                div()
+                                Self::message_bubble(cx)
                                     .py_3()
                                     .px_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().colors().editor_background)
-                                    .border_1()
                                     .when(is_indented, |this| {
                                         this.py_2().px_2().when(opaque_window, |this| {
                                             this.shadow_sm()
                                         })
                                     })
-                                    .border_color(cx.theme().colors().border)
                                     .map(|this| {
                                         if !is_editable {
                                             if is_subagent {
@@ -9207,6 +9306,9 @@ impl ThreadView {
             }) => {
                 let mut is_blank = true;
                 let is_last = entry_ix + 1 == total_entries;
+                let fold_activity = !show_grouped_activity
+                    && self.can_fold_compact_entries(cx)
+                    && !(is_last && self.thread.read(cx).status() == ThreadStatus::Generating);
 
                 let message_body = v_flex()
                     .w_full()
@@ -9214,58 +9316,18 @@ impl ThreadView {
                     .children(chunks.iter().enumerate().filter_map(
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
-                                if chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity
-                                    && AgentSettings::get_global(cx).message_detail
-                                        == settings::AgentMessageDetail::Compact
-                                    && !self.thread_search_visible
-                                {
-                                    is_blank = is_blank && !block.visible_content(cx);
-                                    let key = (entry_ix, chunk_ix);
-                                    let expanded =
-                                        self.entry_view_state.read(cx).is_activity_expanded(key);
-                                    return Some(
-                                        v_flex()
-                                            .id(("activity-block", chunk_ix))
-                                            .debug_selector(move || {
-                                                format!("activity-block-{entry_ix}-{chunk_ix}")
-                                            })
-                                            .w_full()
-                                            .child(
-                                                Button::new(
-                                                    ("activity", chunk_ix),
-                                                    if expanded {
-                                                        "▾ Activity"
-                                                    } else {
-                                                        "▸ Activity"
-                                                    },
-                                                )
-                                                .label_size(LabelSize::Small)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.entry_view_state.update(cx, |state, _| {
-                                                        state.toggle_activity_expansion(key)
-                                                    });
-                                                    this.list_state
-                                                        .remeasure_items(entry_ix..entry_ix + 1);
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .when(expanded, |element| {
-                                                element.child(self.render_message_content(
-                                                    entry_ix, chunk_ix, block, window, cx,
-                                                ))
-                                            })
-                                            .into_any_element(),
-                                    );
-                                }
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
-                                    div()
-                                        .id(("assistant-message-chunk", chunk_ix))
-                                        .child(self.render_message_content(
-                                            entry_ix, chunk_ix, block, window, cx,
-                                        ))
-                                        .into_any_element()
+                                    self.render_assistant_message_chunk(
+                                        (entry_ix, chunk_ix),
+                                        chunk.purpose(),
+                                        block,
+                                        fold_activity,
+                                        window,
+                                        cx,
+                                    )
+                                    .into_any_element()
                                 })
                             }
                             AssistantMessageChunk::Thought { block, .. } => {
@@ -9288,6 +9350,7 @@ impl ThreadView {
                     Empty.into_any()
                 } else {
                     v_flex()
+                        .id(("assistant-message", entry_ix))
                         .px_5()
                         .py_1p5()
                         .when(is_last, |this| this.pb_4())
@@ -10522,8 +10585,103 @@ impl ThreadView {
         self.entry_view_state.update(cx, |state, cx| {
             state.toggle_thinking_block_expansion(key, cx);
         });
+        self.list_state.remeasure_items(key.0..key.0 + 1);
         self.refresh_thread_search(window, cx);
         cx.notify();
+    }
+
+    fn message_bubble(cx: &App) -> Div {
+        let colors = cx.theme().colors();
+        v_flex()
+            .min_w_0()
+            .rounded_md()
+            .bg(colors.editor_background)
+            .border_1()
+            .border_color(colors.border)
+    }
+
+    fn message_disclosure(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        icon: IconName,
+        expanded: bool,
+    ) -> Button {
+        let chevron = if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        Button::new(id, label)
+            .label_size(LabelSize::Small)
+            .color(Color::Muted)
+            .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            .end_icon(
+                Icon::new(chevron)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .aria_expanded(expanded)
+            .tab_index(0isize)
+    }
+
+    fn render_assistant_message_chunk(
+        &self,
+        key: (usize, usize),
+        purpose: acp_thread::AssistantMessagePurpose,
+        block: &acp_thread::MessageContent,
+        fold_activity: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use acp_thread::AssistantMessagePurpose;
+
+        let (entry_ix, chunk_ix) = key;
+        let presentation = match purpose {
+            AssistantMessagePurpose::Response => None,
+            AssistantMessagePurpose::Progress => {
+                Some(("Progress", IconName::TodoProgress, Color::Accent))
+            }
+            AssistantMessagePurpose::Activity => {
+                Some(("Activity", IconName::ToolHammer, Color::Muted))
+            }
+            AssistantMessagePurpose::Decision => Some(("Decision", IconName::Info, Color::Accent)),
+            AssistantMessagePurpose::Error => Some(("Error", IconName::XCircle, Color::Error)),
+        };
+        let collapsible = fold_activity && purpose == AssistantMessagePurpose::Activity;
+        let expanded = !collapsible || self.entry_view_state.read(cx).is_activity_expanded(key);
+
+        Self::message_bubble(cx)
+            .id(("assistant-message-chunk", chunk_ix))
+            .w_full()
+            .gap_1p5()
+            .p_2()
+            .when(collapsible, |this| {
+                this.debug_selector(move || format!("activity-block-{entry_ix}-{chunk_ix}"))
+            })
+            .when_some(presentation, |this, (label, icon, color)| {
+                if collapsible {
+                    this.child(div().child(
+                        Self::message_disclosure("activity", label, icon, expanded).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.entry_view_state
+                                    .update(cx, |state, _| state.toggle_activity_expansion(key));
+                                this.list_state.remeasure_items(entry_ix..entry_ix + 1);
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                } else {
+                    this.child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(Icon::new(icon).size(IconSize::Small).color(color))
+                            .child(Label::new(label).size(LabelSize::Small).color(color)),
+                    )
+                }
+            })
+            .when(expanded, |this| {
+                this.child(self.render_message_content(entry_ix, chunk_ix, block, window, cx))
+            })
     }
 
     fn render_message_content(
@@ -10566,9 +10724,6 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let header_id = SharedString::from(format!("thinking-block-header-{}", entry_ix));
-        let card_header_id = SharedString::from("inner-card-header");
-
         let key = (entry_ix, chunk_ix);
 
         let entry_view_state = self.entry_view_state.read(cx);
@@ -10584,52 +10739,22 @@ impl ThreadView {
             }
         }
 
-        let panel_bg = cx.theme().colors().panel_background;
+        let bubble_background = cx.theme().colors().editor_background;
+        let header = Self::message_disclosure("thinking", "Thinking", IconName::ToolThink, is_open)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_thinking_block_expansion(key, window, cx);
+            }));
 
-        v_flex()
+        Self::message_bubble(cx)
             .id(("thinking-block", chunk_ix))
-            .gap_1()
-            .child(
-                h_flex()
-                    .id(header_id)
-                    .group(&card_header_id)
-                    .relative()
-                    .w_full()
-                    .pr_1()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .h(window.line_height() - px(2.))
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .child(
-                                Icon::new(IconName::ToolThink)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.tool_name_font_size())
-                                    .text_color(cx.theme().colors().text_muted)
-                                    .child("Thinking"),
-                            ),
-                    )
-                    .child(
-                        Disclosure::new(("expand", entry_ix), is_open)
-                            .opened_icon(IconName::ChevronUp)
-                            .closed_icon(IconName::ChevronDown)
-                            .visible_on_hover(&card_header_id)
-                            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                                this.toggle_thinking_block_expansion(key, window, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                        this.toggle_thinking_block_expansion(key, window, cx);
-                    }))
-                    .map(|header| {
-                        self.render_message_context_menu(entry_ix, None, header.into_any(), cx)
-                    }),
-            )
+            .gap_1p5()
+            .p_2()
+            .child(self.render_message_context_menu(
+                entry_ix,
+                None,
+                div().child(header).into_any_element(),
+                cx,
+            ))
             .when(is_open, |this| {
                 this.child(
                     div()
@@ -10655,8 +10780,8 @@ impl ThreadView {
                         .when(is_constrained, |this| {
                             this.child(div().absolute().inset_0().size_full().bg(linear_gradient(
                                 180.,
-                                linear_color_stop(panel_bg.opacity(0.8), 0.),
-                                linear_color_stop(panel_bg.opacity(0.), 0.1),
+                                linear_color_stop(bubble_background.opacity(0.8), 0.),
+                                linear_color_stop(bubble_background.opacity(0.), 0.1),
                             )))
                         }),
                 )
@@ -10733,13 +10858,22 @@ impl ThreadView {
                             let entity = entity.clone();
                             let workspace = workspace.clone();
                             move |window, cx| {
-                                if let Some(workspace) = workspace.upgrade() {
-                                    entity
-                                        .update(cx, |this, cx| {
-                                            this.open_thread_as_markdown(workspace, window, cx)
-                                        })
-                                        .detach_and_log_err(cx);
-                                }
+                                crate::companion_window::with_workspace_window(
+                                    &workspace,
+                                    window,
+                                    cx,
+                                    |workspace, window, cx| {
+                                        entity
+                                            .update(cx, |this, cx| {
+                                                this.open_thread_as_markdown(
+                                                    workspace.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .detach_and_log_err(cx);
+                                    },
+                                );
                             }
                         });
 
@@ -10923,10 +11057,9 @@ impl ThreadView {
                     .children(participant),
             )
             .child(
-                div()
-                    .pl_3()
-                    .border_l_2()
-                    .border_color(cx.theme().colors().border)
+                Self::message_bubble(cx)
+                    .id(("session-message", entry_ix))
+                    .p_2()
                     .child(self.render_message_content(entry_ix, 0, &message.content, window, cx)),
             )
     }
@@ -11100,10 +11233,9 @@ impl ThreadView {
             started_at.elapsed()
         };
 
-        let header_group = SharedString::from(format!(
-            "terminal-tool-header-group-{}",
-            terminal.entity_id()
-        ));
+        let terminal_header_id = format!("{}-{}", terminal.entity_id(), layout.id_str());
+        let header_group =
+            SharedString::from(format!("terminal-tool-header-group-{terminal_header_id}"));
         let border_color = cx.theme().colors().border.opacity(0.6);
 
         let working_dir = working_dir
@@ -11145,48 +11277,44 @@ impl ThreadView {
             }
         });
 
-        let header = TerminalToolHeader::new(
-            terminal.entity_id().to_string(),
-            header_group,
-            working_dir,
-            is_expanded,
-        )
-        .elapsed(time_elapsed)
-        .running(!command_finished && !needs_confirmation)
-        .on_toggle_expand(cx.listener({
-            let id = tool_call.id.clone();
-            move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
-                cx.notify();
-            }
-        }))
-        .when(terminal_data.is_process_backed(), |header| {
-            header.on_stop({
-                let terminal = terminal.clone();
-                cx.listener(move |this, _event, _window, cx| {
-                    terminal.update(cx, |terminal, cx| {
-                        terminal.stop_by_user(cx);
-                    });
-                    if AgentSettings::get_global(cx).cancel_generation_on_terminal_stop {
-                        this.cancel_generation(cx);
+        let header =
+            TerminalToolHeader::new(terminal_header_id, header_group, working_dir, is_expanded)
+                .elapsed(time_elapsed)
+                .running(!command_finished && !needs_confirmation)
+                .on_toggle_expand(cx.listener({
+                    let id = tool_call.id.clone();
+                    move |this, _event, window, cx| {
+                        this.entry_view_state.update(cx, |state, _cx| {
+                            state.toggle_tool_call_expansion(&id);
+                        });
+                        this.materialize_tool_call_views(entry_ix, window, cx);
+                        this.refresh_thread_search(window, cx);
+                        cx.notify();
                     }
+                }))
+                .when(terminal_data.is_process_backed(), |header| {
+                    header.on_stop({
+                        let terminal = terminal.clone();
+                        cx.listener(move |this, _event, _window, cx| {
+                            terminal.update(cx, |terminal, cx| {
+                                terminal.stop_by_user(cx);
+                            });
+                            if AgentSettings::get_global(cx).cancel_generation_on_terminal_stop {
+                                this.cancel_generation(cx);
+                            }
+                        })
+                    })
                 })
-            })
-        })
-        .when_some(truncated_tooltip, |header, tooltip| {
-            header.truncated(tooltip)
-        })
-        .when(tool_failed || command_failed, |header| {
-            header.failed(output.and_then(|output| output.exit_status.exit_code))
-        })
-        .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
-            header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
-        })
-        .command_slot(command_element);
+                .when_some(truncated_tooltip, |header, tooltip| {
+                    header.truncated(tooltip)
+                })
+                .when(tool_failed || command_failed, |header| {
+                    header.failed(output.and_then(|output| output.exit_status.exit_code))
+                })
+                .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
+                    header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
+                })
+                .command_slot(command_element);
 
         let terminal_view = self
             .entry_view_state
@@ -13452,54 +13580,71 @@ impl ThreadView {
             .read(cx)
             .find_project_path(&tool_call_location.path, cx);
 
-        let open_task = self
-            .workspace
-            .update(cx, |workspace, cx| {
-                if let Some(project_path) = project_path {
-                    workspace.open_path(project_path, None, true, window, cx)
-                } else {
-                    workspace.open_abs_path(
-                        tool_call_location.path.clone(),
-                        OpenOptions {
-                            focus: Some(true),
-                            ..Default::default()
-                        },
-                        window,
-                        cx,
-                    )
-                }
-            })
-            .log_err()?;
-        window
-            .spawn(cx, async move |cx| {
-                let item = open_task.await?;
-
-                let Some(active_editor) = item.downcast::<Editor>() else {
-                    return anyhow::Ok(());
-                };
-
-                active_editor.update_in(cx, |editor, window, cx| {
-                    let snapshot = editor.buffer().read(cx).snapshot(cx);
-                    if snapshot.as_singleton().is_some()
-                        && let Some(anchor) = snapshot.anchor_in_excerpt(agent_location.position)
-                    {
-                        editor.change_selections(Default::default(), window, cx, |selections| {
-                            selections.select_anchor_ranges([anchor..anchor]);
-                        })
+        crate::companion_window::with_workspace_window(
+            &self.workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
+                let open_task = workspace.update(cx, |workspace, cx| {
+                    if let Some(project_path) = project_path {
+                        workspace.open_path(project_path, None, true, window, cx)
                     } else {
-                        // ACP numbers lines from 1; editor rows start at 0.
-                        let row = tool_call_location
-                            .line
-                            .map_or(0, |line| line.saturating_sub(1));
-                        editor.change_selections(Default::default(), window, cx, |selections| {
-                            selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
-                        })
+                        workspace.open_abs_path(
+                            tool_call_location.path.clone(),
+                            OpenOptions {
+                                focus: Some(true),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        )
                     }
-                })?;
+                });
+                window
+                    .spawn(cx, async move |cx| {
+                        let item = open_task.await?;
 
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+                        let Some(active_editor) = item.downcast::<Editor>() else {
+                            return anyhow::Ok(());
+                        };
+
+                        active_editor.update_in(cx, |editor, window, cx| {
+                            let snapshot = editor.buffer().read(cx).snapshot(cx);
+                            if snapshot.as_singleton().is_some()
+                                && let Some(anchor) =
+                                    snapshot.anchor_in_excerpt(agent_location.position)
+                            {
+                                editor.change_selections(
+                                    Default::default(),
+                                    window,
+                                    cx,
+                                    |selections| {
+                                        selections.select_anchor_ranges([anchor..anchor]);
+                                    },
+                                )
+                            } else {
+                                // ACP numbers lines from 1; editor rows start at 0.
+                                let row = tool_call_location
+                                    .line
+                                    .map_or(0, |line| line.saturating_sub(1));
+                                editor.change_selections(
+                                    Default::default(),
+                                    window,
+                                    cx,
+                                    |selections| {
+                                        selections.select_ranges([
+                                            Point::new(row, 0)..Point::new(row, 0)
+                                        ]);
+                                    },
+                                )
+                            }
+                        })?;
+
+                        anyhow::Ok(())
+                    })
+                    .detach_and_log_err(cx);
+            },
+        );
 
         None
     }
@@ -13924,12 +14069,28 @@ impl ThreadView {
                     ),
                 )
             })
-            .child(
-                img(image)
-                    .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
-            )
+            .child({
+                let workspace = self.workspace.clone();
+                let source = gpui::ImageSource::from(image);
+                img(source.clone())
+                    .id("image-thumbnail")
+                    .self_start()
+                    .min_w_0()
+                    .max_w_full()
+                    .constrain_intrinsic_size(rems(24.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text("Enlarge Image"))
+                    .on_click(move |_, window, cx| {
+                        crate::mention_set::ImagePreview::show(
+                            source.clone(),
+                            &workspace,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    })
+            })
             .into_any_element()
     }
 
@@ -16065,10 +16226,22 @@ pub(crate) fn open_link(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(workspace) = workspace.upgrade() else {
-        return;
-    };
+    crate::companion_window::with_workspace_window(
+        workspace,
+        window,
+        cx,
+        |workspace, window, cx| {
+            open_link_in_workspace(url, workspace, window, cx);
+        },
+    );
+}
 
+fn open_link_in_workspace(
+    url: SharedString,
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let path_style = workspace.read(cx).path_style(cx);
     let path_url = url
         .strip_prefix('`')

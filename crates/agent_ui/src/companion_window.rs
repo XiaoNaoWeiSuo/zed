@@ -4,23 +4,27 @@ use std::sync::Arc;
 
 use db::kvp::KeyValueStore;
 use gpui::{
-    AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, Global,
-    SharedString, Subscription, TaskExt, WeakEntity, Window, WindowBounds, WindowHandle, point,
-    prelude::*, px, size,
+    Action, AnimationExt, AnyElement, App, Bounds, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, Global, SharedString, Subscription, TaskExt, WeakEntity, Window, WindowBounds,
+    WindowHandle, point, prelude::*, px, size,
 };
 use project::Project;
 use serde::{Deserialize, Serialize};
 use title_bar::agent_usage::AgentUsageIndicator;
 use ui::{GradientFade, Tab, Tooltip, prelude::*};
 use util::ResultExt as _;
-use workspace::{AppState, MultiWorkspace, Workspace};
+use workspace::{AppState, ModalLayer, MultiWorkspace, Workspace};
 
-use crate::{AgentPanel, ConversationView, ThreadId};
+use crate::{
+    AgentDiffPane, AgentPanel, ConversationView, NewNativeAgentThreadFromSummary, NewThread,
+    OpenAgentDiff, ThreadId,
+};
 
 /// The keyboard focus target and root view of a window that shows a single
 /// agent conversation outside of the main workspace window.
 pub struct CompanionWindow {
     conversation: Entity<ConversationView>,
+    pub(crate) image_preview_layer: Entity<ModalLayer>,
     thread_id: ThreadId,
     source_workspace: WeakEntity<Workspace>,
     source_project: Entity<Project>,
@@ -60,6 +64,7 @@ impl CompanionWindow {
 
         Self {
             conversation,
+            image_preview_layer: cx.new(|_| ModalLayer::new()),
             thread_id,
             source_workspace,
             source_project,
@@ -128,6 +133,30 @@ impl CompanionWindow {
         adopt_in_window(&workspace, source_window, self.conversation.clone(), cx)
     }
 
+    fn forward_workspace_action<A: Action>(
+        &mut self,
+        action: &A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = action.boxed_clone();
+        with_workspace_window(
+            &self.source_workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
+                let focus = workspace.focus_handle(cx);
+                // Frame callbacks run before drawing. Give a newly activated workspace
+                // one draw to install its action handlers before dispatching to it.
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        focus.dispatch_action(action.as_ref(), window, cx);
+                    });
+                });
+            },
+        );
+    }
+
     fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let thread_view = self.conversation.read(cx).root_thread_view();
         let show_title_edit = thread_view.as_ref().is_some_and(|thread_view| {
@@ -138,31 +167,13 @@ impl CompanionWindow {
                 .is_focused(window)
         });
 
-        let running_tasks = thread_view.as_ref().map(|thread_view| {
+        let running_tasks = thread_view.as_ref().and_then(|thread_view| {
             thread_view.update(cx, |thread_view, cx| {
                 thread_view.render_running_tasks(window, cx)
             })
         });
         let project_memory_button = thread_view.as_ref().and_then(|thread_view| {
-            thread_view
-                .read(cx)
-                .render_project_checkpoint_status(cx)
-                .map(|(icon, tooltip)| {
-                    let thread_view = thread_view.clone();
-                    IconButton::new("project-memory-status", icon)
-                        .icon_size(IconSize::Small)
-                        .icon_color(if icon == IconName::Warning {
-                            Color::Warning
-                        } else {
-                            Color::Muted
-                        })
-                        .tooltip(Tooltip::text(tooltip))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            thread_view.update(cx, |thread_view, cx| {
-                                thread_view.toggle_project_checkpoint(cx);
-                            });
-                        }))
-                })
+            crate::conversation_view::ThreadView::render_project_memory_button(thread_view, cx)
         });
         let sandbox_status = thread_view.as_ref().and_then(|thread_view| {
             thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
@@ -226,9 +237,70 @@ impl Render for CompanionWindow {
 
         v_flex()
             .size_full()
+            .track_focus(&self.focus_handle)
             .bg(cx.theme().colors().panel_background)
+            .on_action(cx.listener(|this, _: &OpenAgentDiff, window, cx| {
+                let Some(thread) = this.conversation.read(cx).root_thread_view() else {
+                    return;
+                };
+                let thread = thread.read(cx).thread.clone();
+                with_workspace_window(
+                    &this.source_workspace,
+                    window,
+                    cx,
+                    |workspace, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            AgentDiffPane::deploy_in_workspace(thread, workspace, window, cx);
+                        });
+                    },
+                );
+            }))
+            .on_action(cx.listener(Self::forward_workspace_action::<zed_actions::OpenSettingsAt>))
+            .on_action(cx.listener(
+                |this, _: &zed_actions::agent::AddSelectionToThread, window, cx| {
+                    let selection = this.source_workspace.update(cx, |workspace, cx| {
+                        crate::completion_provider::AgentContextSource::from_active(workspace, cx)?
+                            .read_selection(workspace, true, cx)
+                    });
+                    if let Ok(Some(selection)) = selection {
+                        this.conversation.update(cx, |conversation, cx| {
+                            conversation.insert_selection(selection, window, cx);
+                        });
+                    }
+                },
+            ))
+            .on_action(cx.listener(Self::forward_workspace_action::<NewThread>))
+            .on_action(
+                cx.listener(Self::forward_workspace_action::<NewNativeAgentThreadFromSummary>),
+            )
             .child(self.render_title_bar(window, cx))
-            .child(div().flex_1().min_h_0().child(self.conversation.clone()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.conversation.clone())
+                    .when(self.source_project.read(cx).is_local(), |content| {
+                        content.child(
+                            div()
+                                .invisible()
+                                .absolute()
+                                .inset_0()
+                                .bg(cx.theme().colors().drop_target_background)
+                                .drag_over::<ExternalPaths>(|this, _, _, _| this.visible())
+                                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                    ConversationView::drop_external_paths(
+                                        &this.conversation,
+                                        &this.source_project,
+                                        paths,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .child(self.image_preview_layer.clone())
     }
 }
 
@@ -391,6 +463,42 @@ pub fn window_for_workspace(
             .ok()?;
         contains.then_some(handle)
     })
+}
+
+pub(crate) fn with_workspace_window(
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+    callback: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App),
+) {
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    if window
+        .window_handle()
+        .downcast::<CompanionWindow>()
+        .is_none()
+    {
+        callback(&workspace, window, cx);
+        return;
+    }
+
+    let Some(source) = window_for_workspace(cx, &workspace) else {
+        return;
+    };
+    cx.update_window(source.into(), |root, window, cx| {
+        let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() else {
+            return;
+        };
+        if multi_workspace.read(cx).workspace() != &workspace {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+            });
+        }
+        window.activate_window();
+        callback(&workspace, window, cx);
+    })
+    .log_err();
 }
 
 fn adopt_in_window(
@@ -662,6 +770,11 @@ pub fn open_companion_window(
     })?;
 
     handle.update(cx, |companion, window, cx| {
+        companion
+            .conversation
+            .read(cx)
+            .activation_focus_handle(cx)
+            .focus(window, cx);
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             if let Some(companion) = weak.upgrade() {

@@ -16,6 +16,8 @@ use workspace::{OpenOptions, Workspace};
 
 use crate::open_abs_path_at_point;
 
+type ImageClick = Box<dyn Fn(&WeakEntity<Workspace>, &mut Window, &mut App)>;
+
 #[derive(IntoElement)]
 pub struct MentionCrease {
     id: ElementId,
@@ -27,6 +29,7 @@ pub struct MentionCrease {
     is_loading: bool,
     tooltip: Option<SharedString>,
     image_preview: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
+    on_image_click: Option<ImageClick>,
 }
 
 impl MentionCrease {
@@ -49,6 +52,7 @@ impl MentionCrease {
             is_loading: false,
             tooltip: None,
             image_preview: None,
+            on_image_click: None,
         }
     }
 
@@ -77,6 +81,14 @@ impl MentionCrease {
         self
     }
 
+    pub fn on_image_click(
+        mut self,
+        handler: impl Fn(&WeakEntity<Workspace>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_image_click = Some(Box::new(handler));
+        self
+    }
+
     pub fn image_preview(
         mut self,
         builder: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
@@ -94,6 +106,7 @@ impl RenderOnce for MentionCrease {
         let is_loading = self.is_loading;
         let tooltip = self.tooltip;
         let image_preview = self.image_preview;
+        let on_image_click = self.on_image_click;
 
         let button_height = DefiniteLength::Absolute(AbsoluteLength::Pixels(
             px(window.line_height().into()) - px(1.),
@@ -109,7 +122,11 @@ impl RenderOnce for MentionCrease {
                 self.mention_uri.clone().zip(self.workspace.clone()),
                 |this, (mention_uri, workspace)| {
                     this.on_click(move |_event, window, cx| {
-                        open_mention_uri(mention_uri.clone(), &workspace, window, cx);
+                        if let Some(on_image_click) = &on_image_click {
+                            on_image_click(&workspace, window, cx);
+                        } else {
+                            open_mention_uri(mention_uri.clone(), &workspace, window, cx);
+                        }
                     })
                 },
             )
@@ -158,11 +175,25 @@ fn open_mention_uri(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(workspace) = workspace.upgrade() else {
-        return;
-    };
+    crate::companion_window::with_workspace_window(
+        workspace,
+        window,
+        cx,
+        |workspace, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                open_mention_uri_in_workspace(mention_uri, workspace, window, cx);
+            });
+        },
+    );
+}
 
-    workspace.update(cx, |workspace, cx| match mention_uri {
+fn open_mention_uri_in_workspace(
+    mention_uri: MentionUri,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    match mention_uri {
         MentionUri::File { abs_path } => {
             open_abs_path_at_point(workspace, abs_path, None, window, cx);
         }
@@ -215,7 +246,7 @@ fn open_mention_uri(
         | MentionUri::TerminalSelection { .. }
         | MentionUri::GitDiff { .. }
         | MentionUri::MergeConflict { .. } => {}
-    });
+    }
 }
 
 /// Notify the user that rules became skills and open the skill the rule was

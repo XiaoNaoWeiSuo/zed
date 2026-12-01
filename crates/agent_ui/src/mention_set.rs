@@ -12,8 +12,9 @@ use editor::{
 };
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
-    AppContext, ClipboardEntry, Context, Empty, Entity, EntityId, Image, ImageFormat, Img,
-    SharedString, Task, WeakEntity,
+    AppContext, ClipboardEntry, Context, DismissEvent, Empty, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Image, ImageFormat, ImageSource, Img, ObjectFit, SharedString,
+    StyledImage, Task, WeakEntity, img,
 };
 use http_client::{AsyncBody, HttpClientWithUrl};
 use itertools::Either;
@@ -35,7 +36,7 @@ use std::{
 use text::OffsetRangeExt;
 use ui::{Disclosure, Toggleable, prelude::*};
 use util::{ResultExt, debug_panic, rel_path::RelPath};
-use workspace::{Workspace, notifications::NotifyResultExt as _};
+use workspace::{ModalView, Workspace, notifications::NotifyResultExt as _};
 
 use crate::ui::MentionCrease;
 
@@ -1409,7 +1410,11 @@ impl Render for LoadingContext {
                 this.tooltip(tooltip_text)
             })
             .when_some(self.image.clone(), |this, image_task| {
-                this.image_preview(move |_, cx| {
+                let open_image = image_task.clone();
+                this.on_image_click(move |workspace, window, cx| {
+                    ImagePreview::open(open_image.clone(), workspace, window, cx);
+                })
+                .image_preview(move |_, cx| {
                     let image = image_task.peek().cloned().transpose().ok().flatten();
                     let image_task = image_task.clone();
                     cx.new::<ImageHover>(|cx| ImageHover {
@@ -1442,11 +1447,148 @@ impl Render for ImageHover {
             div()
                 .p_1p5()
                 .elevation_2(cx)
-                .child(gpui::img(image).h_auto().max_w_96().rounded_sm())
+                .child(
+                    img(image)
+                        .id("image-hover")
+                        .constrain_intrinsic_size(rems(24.))
+                        .rounded_sm(),
+                )
                 .into_any_element()
         } else {
             gpui::Empty.into_any_element()
         }
+    }
+}
+
+pub(crate) struct ImagePreview {
+    focus_handle: FocusHandle,
+    image: Option<ImageSource>,
+    failed: bool,
+    _task: Option<Task<()>>,
+}
+
+impl ImagePreview {
+    pub(crate) fn show(
+        image: ImageSource,
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::toggle(workspace, window, cx, |_, cx| Self {
+            focus_handle: cx.focus_handle(),
+            image: Some(image),
+            failed: false,
+            _task: None,
+        });
+    }
+
+    fn open(
+        image: Shared<Task<Result<Arc<Image>, String>>>,
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(Ok(image)) = image.peek() {
+            Self::show(image.clone().into(), workspace, window, cx);
+            return;
+        }
+        Self::toggle(workspace, window, cx, |_, cx| Self {
+            focus_handle: cx.focus_handle(),
+            image: None,
+            failed: false,
+            _task: Some(cx.spawn(async move |this, cx| {
+                let result = image.await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(image) => this.image = Some(image.into()),
+                        Err(error) => {
+                            log::error!("failed to load image attachment: {error}");
+                            this.failed = true;
+                        }
+                    }
+                    cx.notify();
+                })
+                .log_err();
+            })),
+        });
+    }
+
+    fn toggle(
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+        build: impl FnOnce(&mut Window, &mut Context<Self>) -> Self,
+    ) {
+        if let Some(Some(companion)) = window.root::<crate::companion_window::CompanionWindow>() {
+            let layer = companion.read(cx).image_preview_layer.clone();
+            layer.update(cx, |layer, cx| layer.toggle_modal(window, cx, build));
+        } else {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, build)
+                })
+                .log_err();
+        }
+    }
+}
+
+impl Focusable for ImagePreview {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<DismissEvent> for ImagePreview {}
+
+impl ModalView for ImagePreview {
+    fn fade_out_background(&self) -> bool {
+        true
+    }
+}
+
+impl Render for ImagePreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = viewport.width * 0.9;
+        let height = (viewport.height - rems(6.).to_pixels(window.rem_size()))
+            .min(viewport.height * 0.8)
+            .max(px(0.));
+        let status = move |text: &'static str| {
+            h_flex()
+                .w(width)
+                .h(height)
+                .justify_center()
+                .child(Label::new(text).color(Color::Muted))
+                .into_any_element()
+        };
+        let content = match self.image.clone() {
+            Some(image) => img(image)
+                .id("image-preview-content")
+                .w(width)
+                .h(height)
+                .object_fit(ObjectFit::Contain)
+                .with_loading(move || status("Loading image…"))
+                .with_fallback(move || status("Image could not be displayed."))
+                .into_any_element(),
+            None if self.failed => status("Image could not be displayed."),
+            None => status("Loading image…"),
+        };
+
+        v_flex()
+            .id("agent-image-preview")
+            .relative()
+            .p_1p5()
+            .elevation_2(cx)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .child(content)
+            .child(
+                div().absolute().top_2().right_2().child(
+                    IconButton::new("close-image-preview", IconName::Close)
+                        .tooltip(ui::Tooltip::text("Close Image Preview"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                ),
+            )
     }
 }
 

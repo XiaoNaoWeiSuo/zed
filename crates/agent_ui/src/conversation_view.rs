@@ -28,10 +28,10 @@ use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    PlatformDisplay, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun,
-    TextStyle, WeakEntity, Window, WindowHandle, WindowId, div, ease_in_out, img,
-    linear_color_stop, linear_gradient, list, pulsating_between,
+    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, PlatformDisplay,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
+    Window, WindowHandle, WindowId, div, ease_in_out, img, linear_color_stop, linear_gradient,
+    list, pulsating_between,
 };
 use language::{Buffer, Language};
 #[cfg(test)]
@@ -1994,6 +1994,13 @@ impl ConversationView {
                     active.update(cx, |active, cx| {
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
+                        if AgentSettings::get_global(cx).message_detail
+                            == settings::AgentMessageDetail::Compact
+                        {
+                            active
+                                .list_state
+                                .remeasure_items(0..active.list_state.item_count());
+                        }
                     });
                 }
             }
@@ -3787,6 +3794,42 @@ impl ConversationView {
         }
     }
 
+    pub(crate) fn drop_external_paths(
+        conversation: &Entity<Self>,
+        project: &Entity<Project>,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !project.read(cx).is_local() {
+            return;
+        }
+
+        let tasks = paths
+            .paths()
+            .iter()
+            .map(|path| Workspace::project_path_for_path(project.clone(), path, false, cx))
+            .collect::<Vec<_>>();
+        let conversation = conversation.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let (worktrees, paths) = futures::future::join_all(tasks)
+                    .await
+                    .into_iter()
+                    .filter_map(|entry| entry.log_err())
+                    .unzip::<_, _, Vec<_>, Vec<_>>();
+                if !paths.is_empty() {
+                    cx.update(|window, cx| {
+                        conversation.update(cx, |conversation, cx| {
+                            conversation.insert_dragged_files(paths, worktrees, window, cx);
+                        })
+                    })??;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+    }
+
     pub(crate) fn insert_dragged_files(
         &self,
         paths: Vec<project::ProjectPath>,
@@ -4124,6 +4167,7 @@ fn render_agent_markdown(
     let workspace = workspace.clone();
     let worktree_roots = code_span_resolver.worktree_roots(cx);
     let resolver = code_span_resolver.clone();
+    let image_workspace = workspace.clone();
     MarkdownElement::new(markdown, style)
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
             copy_button_visibility: markdown::CopyButtonVisibility::VisibleOnHover,
@@ -4131,6 +4175,9 @@ fn render_agent_markdown(
             border: false,
         })
         .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
+        .image_preview(rems(24.), move |image, window, cx| {
+            crate::mention_set::ImagePreview::show(image, &image_workspace, window, cx);
+        })
         .on_url_click(move |text, window, cx| {
             thread_view::open_link(text, &workspace, window, cx);
         })
@@ -5142,10 +5189,11 @@ pub(crate) mod tests {
             .read_with(cx, |view, _| view.root_thread_view())
             .expect("root thread view");
         thread_view.update(cx, |view, cx| {
-            let (icon, _) = view
+            let (icon, color, _) = view
                 .render_project_checkpoint_status(cx)
                 .expect("memory status");
             assert_eq!(icon, IconName::DatabaseZap);
+            assert_eq!(color, Color::Muted);
             view.toggle_project_checkpoint(cx);
         });
         cx.run_until_parked();
@@ -5158,7 +5206,19 @@ pub(crate) mod tests {
         cx.simulate_click(evidence.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("checkpoint-evidence-output").is_some());
+        thread_view.read_with(cx, |view, cx| {
+            let (_, color, _) = view
+                .render_project_checkpoint_status(cx)
+                .expect("memory status");
+            assert_eq!(color, Color::Error);
+        });
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
         thread_view.update(cx, |view, cx| {
+            let (_, color, _) = view
+                .render_project_checkpoint_status(cx)
+                .expect("memory status");
+            assert_eq!(color, Color::Muted);
             view.toggle_project_checkpoint(cx);
         });
         cx.run_until_parked();
@@ -11081,6 +11141,13 @@ pub(crate) mod tests {
                 acp_v1::ToolCall::new("inspect", "Inspect")
                     .status(acp_v1::ToolCallStatus::Completed),
             ),
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                "A separate thinking block.".into(),
+            )),
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("read_again", "Read again")
+                    .status(acp_v1::ToolCallStatus::Completed),
+            ),
         ] {
             thread.update(cx, |thread, cx| {
                 thread
@@ -11119,6 +11186,15 @@ pub(crate) mod tests {
                 ThreadView::completed_tool_group(entries, start + 7, cx),
                 None
             );
+            assert_eq!(
+                ThreadView::completed_tool_group(entries, start + 8, cx),
+                None,
+                "thinking keeps its own display and never joins the tool group"
+            );
+            assert_eq!(
+                ThreadView::completed_tool_group(entries, start + 9, cx),
+                None
+            );
         });
     }
 
@@ -11132,6 +11208,12 @@ pub(crate) mod tests {
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         thread.update(cx, |thread, cx| {
             thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running session");
+            thread
                 .upsert_assistant_message(
                     acp_v2::AgentMessage::new("activity")
                         .content(vec!["Command details\n\n".repeat(15).into()])
@@ -11141,6 +11223,36 @@ pub(crate) mod tests {
                     cx,
                 )
                 .expect("activity");
+        });
+        cx.run_until_parked();
+        let index = thread.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .position(|entry| matches!(entry, AgentThreadEntry::AssistantMessage(_)))
+                .expect("message")
+        });
+        let selector: &'static str =
+            Box::leak(format!("activity-block-{index}-0").into_boxed_str());
+        let content_selector: &'static str =
+            Box::leak(format!("message-content-{index}-0-0").into_boxed_str());
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "streaming activity stays open"
+        );
+        assert!(cx.debug_bounds(content_selector).is_some());
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                    cx,
+                )
+                .expect("idle session");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selector).is_some());
+        assert!(cx.debug_bounds(content_selector).is_none());
+        thread.update(cx, |thread, cx| {
             thread
                 .upsert_assistant_message(
                     acp_v2::AgentMessage::new("progress")
@@ -11153,12 +11265,7 @@ pub(crate) mod tests {
                 .expect("progress");
         });
         cx.run_until_parked();
-        let index = thread.read_with(cx, |thread, cx| {
-            let index = thread
-                .entries()
-                .iter()
-                .position(|entry| matches!(entry, AgentThreadEntry::AssistantMessage(_)))
-                .expect("message");
+        thread.read_with(cx, |thread, cx| {
             assert_eq!(
                 ThreadView::completed_tool_group(thread.entries(), index, cx),
                 None
@@ -11170,10 +11277,7 @@ pub(crate) mod tests {
                     .and_then(AgentThreadEntry::purpose),
                 Some(acp_thread::AssistantMessagePurpose::Progress)
             );
-            index
         });
-        let selector: &'static str =
-            Box::leak(format!("activity-block-{index}-0").into_boxed_str());
         let collapsed = cx.debug_bounds(selector).expect("collapsed activity");
         cx.simulate_click(
             point(collapsed.origin.x + px(35.), collapsed.origin.y + px(10.)),
@@ -11195,8 +11299,9 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(
             cx.debug_bounds(selector).is_none(),
-            "search exposes all activity text"
+            "search suppresses the compact activity toggle"
         );
+        assert!(cx.debug_bounds(content_selector).is_some());
     }
 
     #[gpui::test]

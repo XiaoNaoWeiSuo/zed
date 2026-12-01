@@ -4440,6 +4440,12 @@ impl AgentPanel {
     }
 
     fn refresh_base_view_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_conversation_view().is_none() {
+            let metrics = agent::run_metrics::AgentRunMetrics::global(cx);
+            metrics.update(cx, |metrics, cx| {
+                metrics.clear_active_session(window.window_handle().window_id(), cx);
+            });
+        }
         self._base_view_observation = match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
                 self._thread_view_subscription =
@@ -6251,31 +6257,12 @@ impl AgentPanel {
             let project_memory_button = self
                 .active_conversation_view()
                 .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
-                .and_then(|thread_view| {
-                    thread_view
-                        .read(cx)
-                        .render_project_checkpoint_status(cx)
-                        .map(|(icon, tooltip)| {
-                            IconButton::new("project-memory-status", icon)
-                                .icon_size(IconSize::Small)
-                                .icon_color(if icon == IconName::Warning {
-                                    Color::Warning
-                                } else {
-                                    Color::Muted
-                                })
-                                .tooltip(Tooltip::text(tooltip))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    thread_view.update(cx, |thread_view, cx| {
-                                        thread_view.toggle_project_checkpoint(cx);
-                                    });
-                                }))
-                        })
-                });
+                .and_then(|thread_view| ThreadView::render_project_memory_button(&thread_view, cx));
 
             let running_tasks = self
                 .active_conversation_view()
                 .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
-                .map(|thread_view| {
+                .and_then(|thread_view| {
                     thread_view.update(cx, |thread_view, cx| {
                         thread_view.render_running_tasks(window, cx)
                     })
@@ -6338,6 +6325,7 @@ impl AgentPanel {
             .drag_over::<DraggedSelection>(|this, _, _, _| this.visible())
             .when(is_local, |this| {
                 this.drag_over::<ExternalPaths>(|this, _, _, _| this.visible())
+                    .on_drop(cx.listener(Self::handle_external_paths_drop))
             })
             .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
                 if this.handle_dragged_terminal_tab(tab, window, cx) {
@@ -6360,9 +6348,6 @@ impl AgentPanel {
                     this.handle_drop(project_paths, vec![], window, cx);
                 }),
             )
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                this.handle_external_paths_drop(paths, window, cx);
-            }))
     }
 
     fn handle_external_paths_drop(
@@ -6382,29 +6367,7 @@ impl AgentPanel {
         let BaseView::AgentThread { conversation_view } = &self.base_view else {
             return;
         };
-        let conversation_view = conversation_view.clone();
-        let tasks = paths
-            .paths()
-            .iter()
-            .map(|path| Workspace::project_path_for_path(self.project.clone(), path, false, cx))
-            .collect::<Vec<_>>();
-        cx.spawn_in(window, async move |_this, cx| {
-            let mut paths = vec![];
-            let mut added_worktrees = vec![];
-            let opened_paths = futures::future::join_all(tasks).await;
-            for entry in opened_paths {
-                if let Some((worktree, project_path)) = entry.log_err() {
-                    added_worktrees.push(worktree);
-                    paths.push(project_path);
-                }
-            }
-            conversation_view
-                .update_in(cx, |conversation_view, window, cx| {
-                    conversation_view.insert_dragged_files(paths, added_worktrees, window, cx);
-                })
-                .log_err();
-        })
-        .detach();
+        ConversationView::drop_external_paths(conversation_view, &self.project, paths, window, cx);
     }
 
     fn paste_external_paths_into_active_terminal(
@@ -14891,6 +14854,65 @@ mod tests {
                     .map(|view| view.entity_id()),
                 Some(conversation_id),
                 "the panel should no longer show the detached conversation"
+            );
+        });
+
+        let file_path = PathBuf::from("/project/file.txt");
+        cx.cx.update(|cx| {
+            cx.update_window(companion.into(), |_, window, cx| {
+                use gpui::{FileDropEvent, InputEvent as _};
+
+                window.draw(cx).clear(cx);
+                let viewport = window.viewport_size();
+                let position = gpui::point(viewport.width * 0.5, viewport.height * 0.5);
+                window.dispatch_event(
+                    FileDropEvent::Entered {
+                        position,
+                        paths: ExternalPaths(vec![file_path.clone()].into()),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+            })
+            .expect("companion window should accept a platform drop");
+        });
+        cx.run_until_parked();
+
+        let expected_uri = MentionUri::File {
+            abs_path: file_path,
+        }
+        .to_uri();
+        companion
+            .read_with(&cx, |companion, cx| {
+                let thread = companion
+                    .conversation()
+                    .read(cx)
+                    .root_thread_view()
+                    .expect("root thread");
+                assert_eq!(
+                    thread.read(cx).message_editor.read(cx).text(cx),
+                    format!("[@file.txt]({expected_uri}) "),
+                );
+            })
+            .expect("companion window should still exist");
+
+        cx.cx.update(|cx| {
+            cx.update_window(companion.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_action(OpenAgentDiff.boxed_clone(), cx);
+            })
+            .expect("companion window should dispatch Review Changes");
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            let workspace = panel.workspace.upgrade().expect("source workspace");
+            assert!(
+                workspace
+                    .read(cx)
+                    .item_of_type::<AgentDiffPane>(cx)
+                    .is_some()
             );
         });
 
