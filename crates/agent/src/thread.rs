@@ -288,6 +288,27 @@ fn completion_event_prevents_replay(event: &LanguageModelCompletionEvent) -> boo
     }
 }
 
+fn completion_event_has_output(event: &LanguageModelCompletionEvent) -> bool {
+    use LanguageModelCompletionEvent::*;
+    use language_model::CompactionUpdate;
+
+    match event {
+        Text(text) | Thinking { text, .. } => !text.is_empty(),
+        RedactedThinking { data } => !data.is_empty(),
+        ReasoningDetails(details) => match details {
+            serde_json::Value::Null => false,
+            serde_json::Value::Array(details) => !details.is_empty(),
+            serde_json::Value::Object(details) => !details.is_empty(),
+            serde_json::Value::String(details) => !details.is_empty(),
+            _ => true,
+        },
+        ToolUse(_) | ToolUseJsonParseError { .. } => true,
+        Compaction(CompactionUpdate::SummaryDelta(delta)) => !delta.is_empty(),
+        Compaction(CompactionUpdate::Finished(_)) => true,
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum RetryStrategy {
     ExponentialBackoff,
@@ -3789,8 +3810,7 @@ impl Thread {
             return Task::ready(());
         };
 
-        self.finish_request_metrics(cx);
-        self.publish_run_metrics(cx, false);
+        self.finish_turn_metrics(cx);
         let checkpoints = self.automatic_checkpoint_inputs(true, false, cx);
         let roots = checkpoints
             .iter()
@@ -4566,10 +4586,7 @@ impl Thread {
         // compaction we're about to perform.
         self.flush_pending_message(cx);
         self.cancel(cx).detach();
-        self.latency.start(turn_started_at);
-        self.reset_request_token_usage();
-        self.throughput = TokenThroughput::default();
-        self.publish_run_metrics(cx, true);
+        self.start_turn_metrics(turn_started_at, cx);
 
         let accepted_marker_index = self.messages.iter().position(
             |message| matches!(message.as_ref(), Message::User(user) if user.id == id && user.content.is_empty()),
@@ -4658,7 +4675,7 @@ impl Thread {
 
                 _ = this.update(cx, |this, cx| {
                     if this.prompt_id == prompt_id {
-                        this.publish_run_metrics(cx, false);
+                        this.finish_turn_metrics(cx);
                         this.running_turn.take();
                     }
                 });
@@ -4751,10 +4768,7 @@ impl Thread {
         // this one if they were never delivered.
         self.flush_interjected_messages(cx);
         self.cancel(cx).detach();
-        self.latency.start(turn_started_at);
-        self.reset_request_token_usage();
-        self.throughput = TokenThroughput::default();
-        self.publish_run_metrics(cx, true);
+        self.start_turn_metrics(turn_started_at, cx);
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
         let event_stream = ThreadEventStream::new(events_tx);
@@ -4878,7 +4892,7 @@ impl Thread {
 
                 _ = this.update(cx, |this, cx| {
                     if this.prompt_id == prompt_id {
-                        this.publish_run_metrics(cx, false);
+                        this.finish_turn_metrics(cx);
                         this.running_turn.take();
                     }
                 });
@@ -5794,10 +5808,11 @@ impl Thread {
                 this.update(cx, |this, cx| {
                     let now = Instant::now();
                     this.latency.note_activity(now);
+                    if completion_event_has_output(&event) {
+                        this.latency.note_request_output(now);
+                    }
                     match &event {
                         LanguageModelCompletionEvent::Text(text) if !text.is_empty() => {
-                            // Compaction output is internal and must not count as
-                            // the first user-visible response token.
                             this.throughput.record_token(now);
                         }
                         LanguageModelCompletionEvent::Thinking { text, .. } if !text.is_empty() => {
@@ -6075,6 +6090,26 @@ impl Thread {
         }
     }
 
+    fn start_turn_metrics(&mut self, started_at: Instant, cx: &mut Context<Self>) {
+        self.latency.start(started_at);
+        self.reset_request_token_usage();
+        self.throughput = TokenThroughput::default();
+        let thread = cx.entity();
+        crate::run_metrics::AgentRunMetrics::global(cx).update(cx, |metrics, cx| {
+            metrics.start_native_turn(self.id.to_string(), &thread, started_at, cx);
+        });
+        self.publish_run_metrics(cx, true);
+    }
+
+    fn finish_turn_metrics(&mut self, cx: &mut Context<Self>) {
+        self.finish_request_metrics(cx);
+        self.publish_run_metrics_inner(cx, false, true);
+        let entity_id = cx.entity_id();
+        crate::run_metrics::AgentRunMetrics::global(cx).update(cx, |metrics, cx| {
+            metrics.finish_native_turn(&self.id.to_string(), entity_id, cx);
+        });
+    }
+
     fn begin_request_metrics(&mut self, started_at: Instant) {
         self.reset_request_token_usage();
         self.latency.begin_request(started_at);
@@ -6101,6 +6136,10 @@ impl Thread {
     }
 
     fn publish_run_metrics(&mut self, cx: &mut Context<Self>, running: bool) {
+        self.publish_run_metrics_inner(cx, running, false);
+    }
+
+    fn publish_run_metrics_inner(&mut self, cx: &mut Context<Self>, running: bool, persist: bool) {
         let cache_hit_rate = self.request_cache_hit_rate();
         let tokens_per_second = self.throughput.rate();
         let mut snapshot = crate::run_metrics::AgentMetricsSnapshot {
@@ -6133,9 +6172,9 @@ impl Thread {
             snapshot.tokens_per_second = Some(tokens_per_second);
         }
 
-        if !running {
+        if persist {
             log::info!(
-                "Agent turn latency: preparation_ms={:?}, response_ms={:?}, first_activity_ms={:?}, first_text_ms={:?}, requests={}, last_prompt_tokens={:?}, last_cache_read_tokens={:?}, last_cache_write_tokens={:?}",
+                "Agent turn latency: preparation_ms={:?}, response_ms={:?}, first_activity_ms={:?}, request_ttft_ms={:?}, requests={}, last_prompt_tokens={:?}, last_cache_read_tokens={:?}, last_cache_write_tokens={:?}",
                 snapshot.preparation_ms,
                 snapshot.response_ms,
                 snapshot.first_activity_ms,
@@ -6151,7 +6190,11 @@ impl Thread {
         self.last_metrics_publish = Some(Instant::now());
         let metrics = crate::run_metrics::AgentRunMetrics::global(cx);
         metrics.update(cx, |metrics, cx| {
-            metrics.update_session(session_id, snapshot, !running, cx);
+            if !running && !self.latency.has_started() {
+                metrics.initialize_session(session_id, snapshot, cx);
+            } else {
+                metrics.update_session(session_id, snapshot, persist, cx);
+            }
         });
     }
 
@@ -6165,6 +6208,12 @@ impl Thread {
         log::trace!("Handling streamed completion event: {:?}", event);
         use LanguageModelCompletionEvent::*;
 
+        let now = Instant::now();
+        let first_output =
+            completion_event_has_output(&event) && self.latency.note_request_output(now);
+        if first_output {
+            self.latency.note_activity(now);
+        }
         match event {
             StartMessage { .. } => {
                 self.latency.note_activity(Instant::now());
@@ -6175,13 +6224,11 @@ impl Thread {
                 if new_text.is_empty() {
                     return Ok(None);
                 }
-                let first_text = self.latency.note_text(Instant::now());
+                self.latency.note_activity(now);
+                self.latency
+                    .set_phase(crate::run_metrics::RequestPhase::Streaming);
                 self.note_token(cx);
-                if first_text {
-                    self.publish_run_metrics(cx, true);
-                } else {
-                    self.note_stream_activity(cx);
-                }
+                self.note_stream_activity(cx);
                 self.handle_text_event(new_text, event_stream)
             }
             Thinking { text, signature } => {
@@ -6228,7 +6275,11 @@ impl Thread {
                 self.latency
                     .set_phase(crate::run_metrics::RequestPhase::Tools);
                 self.note_token(cx);
-                return Ok(self.handle_tool_use_event(tool_use, event_stream, cancellation_rx, cx));
+                let task = self.handle_tool_use_event(tool_use, event_stream, cancellation_rx, cx);
+                if first_output {
+                    self.publish_run_metrics(cx, true);
+                }
+                return Ok(task);
             }
             ToolUseJsonParseError {
                 id,
@@ -6236,7 +6287,7 @@ impl Thread {
                 raw_input,
                 json_parse_error,
             } => {
-                return Ok(self.handle_tool_use_json_parse_error_event(
+                let task = self.handle_tool_use_json_parse_error_event(
                     id,
                     tool_name,
                     raw_input,
@@ -6244,7 +6295,11 @@ impl Thread {
                     event_stream,
                     cancellation_rx,
                     cx,
-                ));
+                );
+                if first_output {
+                    self.publish_run_metrics(cx, true);
+                }
+                return Ok(task);
             }
             UsageUpdate(usage) => {
                 telemetry::event!(
@@ -6272,12 +6327,10 @@ impl Thread {
             }
             Stop(StopReason::Refusal) => {
                 self.finalize_throughput();
-                self.publish_run_metrics(cx, false);
                 return Err(CompletionError::Refusal.into());
             }
             Stop(StopReason::MaxTokens) => {
                 self.finalize_throughput();
-                self.publish_run_metrics(cx, false);
                 return Err(CompletionError::MaxTokens.into());
             }
             Stop(StopReason::ToolUse) => {
@@ -6288,13 +6341,15 @@ impl Thread {
             }
             Stop(StopReason::EndTurn) => {
                 self.finalize_throughput();
-                self.publish_run_metrics(cx, false);
             }
             Started => {
                 self.latency.note_activity(Instant::now());
                 self.publish_run_metrics(cx, true);
             }
             Queued { .. } | Compaction(_) => {}
+        }
+        if first_output {
+            self.publish_run_metrics(cx, true);
         }
 
         Ok(None)
@@ -12535,14 +12590,24 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_turn_metrics_distinguish_thinking_and_text(cx: &mut TestAppContext) {
+    async fn test_turn_metrics_track_output_per_attempt(cx: &mut TestAppContext) {
         let (thread, event_stream, fake) = setup_thread_for_test(cx).await;
         let (_, cancellation_rx) = watch::channel(false);
         thread.update(cx, |thread, cx| {
             thread.set_model(fake.model("fake"), cx);
-            thread
-                .latency
-                .start(Instant::now() - Duration::from_secs(2));
+            let started_at = Instant::now() - Duration::from_secs(2);
+            thread.start_turn_metrics(started_at, cx);
+            thread.begin_request_metrics(started_at);
+            for event in [
+                LanguageModelCompletionEvent::Started,
+                LanguageModelCompletionEvent::Text(String::new()),
+            ] {
+                thread
+                    .handle_completion_event(event, &event_stream, cancellation_rx.clone(), cx)
+                    .expect("lifecycle event");
+            }
+            thread.finish_request_metrics(cx);
+            thread.begin_request_metrics(started_at);
             thread
                 .handle_completion_event(
                     LanguageModelCompletionEvent::Thinking {
@@ -12554,60 +12619,44 @@ mod tests {
                     cx,
                 )
                 .expect("thinking event");
-            thread
-                .handle_completion_event(
-                    LanguageModelCompletionEvent::Text(String::new()),
-                    &event_stream,
-                    cancellation_rx.clone(),
-                    cx,
-                )
-                .expect("empty text");
             let metrics = crate::run_metrics::AgentRunMetrics::global(cx);
-            let snapshot = metrics
+            let session_id = thread.id.to_string();
+            let first_output = metrics
                 .read(cx)
-                .snapshot_for(&thread.id.to_string())
-                .expect("metrics");
-            assert_eq!(snapshot.time_to_first_token_ms, None);
+                .snapshot_for(&session_id)
+                .and_then(|snapshot| snapshot.time_to_first_token_ms)
+                .expect("reasoning is output");
+            assert!(first_output >= 2_000);
             thread
                 .handle_completion_event(
                     LanguageModelCompletionEvent::Text("reply".into()),
                     &event_stream,
-                    cancellation_rx.clone(),
-                    cx,
-                )
-                .expect("text event");
-            thread.publish_run_metrics(cx, true);
-            let first_text = metrics
-                .read(cx)
-                .snapshot_for(&thread.id.to_string())
-                .and_then(|snapshot| snapshot.time_to_first_token_ms)
-                .expect("first text");
-            assert!(first_text >= 2_000);
-            thread.latency.begin_request(Instant::now());
-            thread
-                .handle_completion_event(
-                    LanguageModelCompletionEvent::Text("next request".into()),
-                    &event_stream,
                     cancellation_rx,
                     cx,
                 )
-                .expect("next request text");
-            thread.publish_run_metrics(cx, true);
-            let next_request_first_text = metrics
-                .read(cx)
-                .snapshot_for(&thread.id.to_string())
-                .and_then(|snapshot| snapshot.time_to_first_token_ms)
-                .expect("next request first text");
-            assert!(next_request_first_text < first_text);
-            thread.latency.start(Instant::now());
-            thread.publish_run_metrics(cx, true);
+                .expect("text event");
+            thread.finish_turn_metrics(cx);
+            let metrics = metrics.read(cx);
+            let requests = metrics.request_history_for(&session_id).expect("requests");
+            assert_eq!(requests.len(), 2);
             assert_eq!(
-                metrics
-                    .read(cx)
-                    .snapshot_for(&thread.id.to_string())
-                    .and_then(|snapshot| snapshot.time_to_first_token_ms),
-                None,
-                "the next turn must not inherit the previous first-text timing"
+                requests
+                    .front()
+                    .and_then(|sample| sample.time_to_first_token_ms),
+                None
+            );
+            assert_eq!(
+                requests
+                    .back()
+                    .and_then(|sample| sample.time_to_first_token_ms),
+                Some(first_output)
+            );
+            let turns = metrics.turn_history_for(&session_id).expect("turns");
+            assert_eq!(turns.len(), 1);
+            assert!(
+                turns
+                    .front()
+                    .is_some_and(|duration| *duration >= Duration::from_secs(2))
             );
         });
     }
@@ -13040,9 +13089,14 @@ mod tests {
             assert!(snapshot.preparation_ms.is_some());
             assert!(snapshot.response_ms.is_some());
             assert!(snapshot.first_activity_ms.is_some());
-            assert_eq!(
-                snapshot.time_to_first_token_ms, None,
-                "internal summary text is not the first user-visible reply"
+            assert!(snapshot.time_to_first_token_ms.is_some());
+            assert!(
+                metrics
+                    .read(cx)
+                    .request_history_for(&thread.id.to_string())
+                    .and_then(|samples| samples.front())
+                    .is_some_and(|sample| sample.time_to_first_token_ms.is_some()),
+                "the compaction request should record its first output"
             );
         });
         let final_request = fake.pending_completions().pop().unwrap();

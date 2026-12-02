@@ -1,6 +1,5 @@
-use agent::run_metrics::{AgentRequestSample, AgentRunMetrics};
+use agent::run_metrics::{AgentRequestSample, AgentRunMetrics, MAX_HISTORY_SAMPLES};
 use gpui::{Bounds, Entity, PathBuilder, Subscription, WindowId, canvas, fill, point, size};
-use std::time::Instant;
 use ui::{Tooltip, prelude::*};
 
 pub(super) fn tooltip(
@@ -30,7 +29,7 @@ impl Render for MetricHistory {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = self.metrics.read(cx);
         let metric = self.metric;
-        let (mut values, unit): (Vec<Option<f64>>, &str) = match metric {
+        let (values, unit): (Vec<Option<f64>>, &str) = match metric {
             Metric::Duration => (
                 metrics
                     .active_turn_history(self.window_id)
@@ -50,36 +49,8 @@ impl Render for MetricHistory {
                 "request",
             ),
         };
-        let latest_value = values.iter().rev().find_map(|value| *value);
-        match metric {
-            Metric::Ttft => {
-                let current = metrics
-                    .active_snapshot(self.window_id)
-                    .and_then(|snapshot| snapshot.time_to_first_token_ms)
-                    .map(|time| time as f64);
-                if current.is_some() && current != latest_value {
-                    values.push(current);
-                }
-            }
-            Metric::Duration => {
-                if let Some(current) = metrics
-                    .active_user_turn_timing(self.window_id)
-                    .and_then(|timing| timing.started_at)
-                    .map(|started_at| {
-                        Instant::now()
-                            .saturating_duration_since(started_at)
-                            .as_secs_f64()
-                            * 1_000.
-                    })
-                    && latest_value.is_none_or(|latest| (latest - current).abs() > 1.0)
-                {
-                    values.push(Some(current));
-                }
-            }
-            Metric::Cache | Metric::Decode => {}
-        }
         let count = values.len();
-        let slots = count.clamp(10, 100);
+        let slots = count.clamp(10, MAX_HISTORY_SAMPLES);
         let count_label = if count == 1 {
             format!("1 {unit}")
         } else {
@@ -142,16 +113,15 @@ impl Metric {
             Self::Cache => "Share of input tokens served from the provider’s prompt cache.".to_string(),
             Self::Decode => "Output tokens per second after the first token, including reasoning tokens. Time to first token is excluded.".to_string(),
             Self::Ttft => {
-                let snapshot = metrics.active_snapshot(window_id)?;
-                let details = super::latency_tooltip(snapshot);
-                if snapshot.provider.is_some() {
-                    format!("The chart measures each request from its start to its first nonempty text.\n\n{details}")
-                } else {
-                    details
+                let details = metrics.active_snapshot(window_id).map(super::latency_tooltip);
+                match details {
+                    Some(details) if metrics.active_snapshot(window_id).is_some_and(|snapshot| snapshot.provider.is_none()) => details,
+                    Some(details) => format!("Each point measures a request from its start to its first output.\n\n{details}"),
+                    None => "Each point measures a request from its start to its first output.".to_string(),
                 }
             }
             Self::Duration => {
-                if metrics.active_user_turn_timing(window_id)?.started_at.is_some() {
+                if metrics.active_user_turn_timing(window_id).is_some_and(|timing| timing.started_at.is_some()) {
                     "Elapsed time for the current user message turn, including tools and approvals."
                 } else {
                     "Total time for the most recent user message turn, including tools and approvals."

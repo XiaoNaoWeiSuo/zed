@@ -134,11 +134,11 @@ impl AgentUsageIndicator {
     }
 
     fn render_turn_timer(&self, cx: &App) -> Option<AnyElement> {
-        let timing = self
-            .metrics
-            .read(cx)
-            .active_user_turn_timing(self.window_id)?;
-        let elapsed = timing.elapsed(Instant::now())?;
+        let metrics = self.metrics.read(cx);
+        let elapsed = metrics
+            .active_user_turn_timing(self.window_id)
+            .and_then(|timing| timing.elapsed(Instant::now()))
+            .or_else(|| metrics.active_turn_history(self.window_id)?.back().copied())?;
         Some(
             div()
                 .id("agent-turn-timer")
@@ -311,11 +311,12 @@ impl AgentUsageIndicator {
 impl Render for AgentUsageIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let turn_timer = self.render_turn_timer(cx);
-        let Some(snapshot) = self
-            .metrics
-            .read(cx)
+        let metrics = self.metrics.read(cx);
+        let history = metrics.active_request_history(self.window_id);
+        let has_request_history = history.is_some_and(|history| !history.is_empty());
+        let Some(snapshot) = metrics
             .active_snapshot(self.window_id)
-            .filter(|snapshot| snapshot.running || snapshot.model.is_some())
+            .filter(|snapshot| snapshot.running || snapshot.model.is_some() || has_request_history)
             .cloned()
         else {
             return match turn_timer {
@@ -323,8 +324,18 @@ impl Render for AgentUsageIndicator {
                 None => div().into_any_element(),
             };
         };
-        let cache_hit_rate = snapshot.cache_hit_rate;
-        let tokens_per_second = snapshot.tokens_per_second;
+        let cache_hit_rate = snapshot.cache_hit_rate.or_else(|| {
+            history?
+                .iter()
+                .rev()
+                .find_map(|sample| sample.cache_hit_rate)
+        });
+        let tokens_per_second = snapshot.tokens_per_second.or_else(|| {
+            history?
+                .iter()
+                .rev()
+                .find_map(|sample| sample.tokens_per_second)
+        });
         let time_to_first_token = snapshot.time_to_first_token();
         let context = snapshot
             .context_used_tokens
@@ -372,15 +383,19 @@ impl Render for AgentUsageIndicator {
                     .into_any_element(),
             );
         }
-        if let Some(time_to_first_token) = time_to_first_token {
+        if time_to_first_token.is_some() || has_request_history {
+            let text = match time_to_first_token {
+                Some(elapsed) if snapshot.provider.is_none() => {
+                    format!("{:.2}s Activity", elapsed.as_secs_f32())
+                }
+                Some(elapsed) => format!("{:.2}s TTFT", elapsed.as_secs_f32()),
+                None => "— TTFT".to_string(),
+            };
             children.push(
                 div()
                     .id("agent-time-to-first-text")
                     .tooltip(self.metric_tooltip(turn_history::Metric::Ttft))
-                    .child(
-                        Label::new(format!("{:.2}s TTFT", time_to_first_token.as_secs_f32()))
-                            .size(LabelSize::XSmall),
-                    )
+                    .child(Label::new(text).size(LabelSize::XSmall))
                     .into_any_element(),
             );
         }
@@ -423,7 +438,7 @@ fn phase_label(phase: RequestPhase) -> &'static str {
 
 fn latency_tooltip(snapshot: &AgentMetricsSnapshot) -> String {
     if snapshot.provider.is_none() {
-        return "External agent activity latency. ACP does not report token arrival timestamps; this value is the first entry update, not necessarily the first text.".to_string();
+        return "External agent activity latency measures the first observed entry update. ACP does not expose provider request timing.".to_string();
     }
     let elapsed = |milliseconds: Option<u64>| {
         milliseconds
@@ -431,7 +446,7 @@ fn latency_tooltip(snapshot: &AgentMetricsSnapshot) -> String {
             .unwrap_or_else(|| "Not recorded".to_string())
     };
     format!(
-        "Turn latency (all times measured from turn start):\nPreparation (first request started): {}\nResponse (first provider response received): {}\nFirst event (including lifecycle, reasoning or tools): {}\nTTFT (first nonempty text, not reasoning): {}\nRequest attempts (including retries): {}\nTTFT includes preparation, retries, and any thinking or tool work before the first text.",
+        "Preparation (from turn start): {}\nFirst provider response (from turn start): {}\nFirst event (from turn start): {}\nTTFT (from request start to first output): {}\nRequest attempts (including retries): {}",
         elapsed(snapshot.preparation_ms),
         elapsed(snapshot.response_ms),
         elapsed(snapshot.first_activity_ms),
