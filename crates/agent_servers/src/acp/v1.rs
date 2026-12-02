@@ -870,6 +870,7 @@ impl AcpConnection {
             AcpSession {
                 thread: thread.downgrade(),
                 subagent_root: None,
+                subagent_directories: Default::default(),
                 replay: None,
                 suppress_abort_err: false,
                 session_modes,
@@ -3191,10 +3192,14 @@ mod tests {
                 ErrorCode::InvalidParams,
             ),
         ] {
-            let request = serde_json::from_value::<acp_v2::RequestPermissionRequest>(
-                json!({"sessionId": session_id, "title": "Invalid", "options": options}),
-            )
-            .expect("typed invalid permission");
+            let request = if options.as_array().is_some_and(Vec::is_empty) {
+                acp_v2::RequestPermissionRequest::new(session_id, "Invalid", Vec::new())
+            } else {
+                serde_json::from_value::<acp_v2::RequestPermissionRequest>(
+                    json!({"sessionId": session_id, "title": "Invalid", "options": options}),
+                )
+                .expect("typed invalid permission")
+            };
             let (response, _cancellation) = harness.request(request, cx);
             assert_eq!(
                 v2_response(response, cx, "invalid permission response")
@@ -3782,16 +3787,16 @@ mod tests {
             })
         });
         let first = json!([
-            {"name": "opaque/手動", "description": "First command",
+            {"type": "command", "name": "opaque/手動", "description": "First command",
                 "input": {"type": "text", "hint": "Describe the task", "_meta": {"scope": "input"}},
                 "_meta": {"scope": "command", "retain": [null, 7]}},
-            {"name": "future", "description": "Unknown input",
+            {"type": "_future", "name": "future", "description": "Unknown input",
                 "input": {"type": "_future", "payload": {"retain": [false, null]}}}
         ]);
         let mut expected_events = Vec::new();
         for commands in [
             first,
-            json!([{"name": "only", "description": "Replacement command"}]),
+            json!([{"type": "command", "name": "only", "description": "Replacement command"}]),
             json!([]),
         ] {
             let expected: Vec<acp_v2::AvailableCommand> =
@@ -8470,6 +8475,7 @@ exit 7
             AcpSession {
                 thread: parent.downgrade(),
                 subagent_root: None,
+                subagent_directories: Default::default(),
                 replay: None,
                 suppress_abort_err: false,
                 session_modes: None,

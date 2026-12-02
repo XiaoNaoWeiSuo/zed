@@ -4334,8 +4334,12 @@ impl AcpThread {
         self.session_info.work_dirs.as_ref()
     }
 
-    pub fn set_work_dirs(&mut self, work_dirs: PathList, cx: &mut Context<Self>) {
-        self.session_info.work_dirs = Some(work_dirs);
+    pub fn set_work_dirs(
+        &mut self,
+        work_dirs: impl Into<Option<PathList>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_info.work_dirs = work_dirs.into();
         cx.emit(AcpThreadEvent::WorkingDirectoriesUpdated)
     }
 
@@ -4596,6 +4600,9 @@ impl AcpThread {
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
+        if self.uses_reported_activity() && self.foreground_activity().is_active() {
+            self.clear_session_state(cx).log_err();
+        }
         self.finish_user_turn(cx);
         self.clear_live_subagent_state(cx);
         let changed = self.submissions.disconnect();
@@ -6762,7 +6769,9 @@ impl AcpThread {
             cx.spawn(async move |_, _| {
                 receiver
                     .await
-                    .unwrap_or(acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()))
+                    .unwrap_or(acp_v2::RequestPermissionOutcome::Cancelled(
+                        acp_v2::CancelledPermissionOutcome::new(),
+                    ))
             }),
         ))
     }
@@ -7032,7 +7041,9 @@ impl AcpThread {
                 respond_tx.send(outcome).is_ok()
             }
             PermissionRequestData::Generic { respond_tx, .. } => respond_tx
-                .send(acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()))
+                .send(acp_v2::RequestPermissionOutcome::Cancelled(
+                    acp_v2::CancelledPermissionOutcome::new(),
+                ))
                 .is_ok(),
         };
         if !delivered {
@@ -12440,7 +12451,10 @@ mod tests {
             let (_, elicitation) = thread.elicitation(&elicitation_id).expect("elicitation");
             assert!(matches!(elicitation.status, ElicitationStatus::Canceled));
         });
-        assert_eq!(generic.await, acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()));
+        assert_eq!(
+            generic.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new())
+        );
         assert!(matches!(legacy.await, RequestPermissionOutcome::Cancelled));
         assert!(matches!(
             elicitation.await.action,
@@ -12751,7 +12765,10 @@ mod tests {
                         SubmissionState::Disconnected { receipt } if receipt == &expected_receipt)
                 );
                 assert!(!thread.has_unsettled_submissions());
-                assert_eq!(thread.foreground_activity(), ForegroundActivity::Running);
+                assert_eq!(
+                    thread.foreground_activity(),
+                    ForegroundActivity::Unconfirmed
+                );
             });
             cx.run_until_parked();
         }
@@ -14653,7 +14670,8 @@ mod tests {
                     Some(&snapshot_meta)
                 );
                 thread.upsert_context_compaction_update(
-                    acp_v2::CompactionUpdate::new("metadata").status(acp_v2::CompactionStatus::InProgress)
+                    acp_v2::CompactionUpdate::new("metadata")
+                        .status(acp_v2::CompactionStatus::InProgress)
                         .summary(vec![block.clone()])
                         .meta(metadata.clone()),
                     cx,
@@ -16525,7 +16543,8 @@ mod tests {
         expected_metadata.insert("original".into(), json!(true));
         thread.update(cx, |thread, cx| {
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first").status(acp_v2::CompactionStatus::Completed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Completed)
                     .summary(source.clone())
                     .meta(metadata.clone()),
                 cx,
@@ -16569,7 +16588,8 @@ mod tests {
         );
         thread.update(cx, |thread, cx| {
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first").status(acp_v2::CompactionStatus::Failed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Failed)
                     .error("failure detail")
                     .meta(acp_v2::Meta::new()),
                 cx,
@@ -16593,7 +16613,8 @@ mod tests {
                 "failure detail"
             );
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first").status(acp_v2::CompactionStatus::Failed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Failed)
                     .summary(MaybeUndefined::Null)
                     .error(MaybeUndefined::Null)
                     .meta(MaybeUndefined::Null),
@@ -25010,7 +25031,12 @@ mod tests {
         );
         for (id, response) in pending {
             thread.update(cx, |thread, cx| thread.cancel_permission_request(id, cx));
-            assert_eq!(response.await, acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()));
+            assert_eq!(
+                response.await,
+                acp_v2::RequestPermissionOutcome::Cancelled(
+                    acp_v2::CancelledPermissionOutcome::new()
+                )
+            );
         }
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.pending_permission_requests().count(), 0);
@@ -25288,7 +25314,10 @@ mod tests {
         drop(released_thread);
         cx.run_until_parked();
         assert!(released.upgrade().is_none());
-        assert_eq!(response.await, acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()));
+        assert_eq!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new())
+        );
     }
 
     #[gpui::test]
@@ -25345,7 +25374,10 @@ mod tests {
             );
         });
         thread.update(cx, |thread, cx| thread.cancel_permission_request(id, cx));
-        assert_eq!(response.await, acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()));
+        assert_eq!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new())
+        );
         assert_eq!(*events.borrow(), [(true, id), (false, id)]);
     }
 
@@ -25532,11 +25564,15 @@ mod tests {
             );
             assert_eq!(
                 first_response.await,
-                acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new())
+                acp_v2::RequestPermissionOutcome::Cancelled(
+                    acp_v2::CancelledPermissionOutcome::new()
+                )
             );
             assert_eq!(
                 second_response.await,
-                acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new())
+                acp_v2::RequestPermissionOutcome::Cancelled(
+                    acp_v2::CancelledPermissionOutcome::new()
+                )
             );
         }
 
@@ -25592,7 +25628,12 @@ mod tests {
                 thread.update(cx, |thread, cx| thread.cancel_permission_request(id, cx));
             }
             assert_eq!(*events.borrow(), [(true, id), (false, id)]);
-            assert_eq!(response.await, acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()));
+            assert_eq!(
+                response.await,
+                acp_v2::RequestPermissionOutcome::Cancelled(
+                    acp_v2::CancelledPermissionOutcome::new()
+                )
+            );
         }
     }
 

@@ -4,16 +4,18 @@ use crate::completion_provider::{
 };
 use crate::mention_set::MentionSet;
 use crate::message_editor::SharedSessionCapabilities;
-use agent::ThreadStore;
-use project::Project;
-use workspace::Workspace;
 use acp_thread::{Elicitation, ElicitationEntryId, ElicitationStatus};
+use agent::ThreadStore;
 use agent_client_protocol::{schema::IndexMap, v2::schema as acp};
 use collections::{HashMap, HashSet};
 use component::{Component, ComponentScope, example_group_with_title, single_example};
 use editor::Editor;
 use futures::channel::oneshot;
-use gpui::{AnyElement, App, Div, Empty, Entity, FocusHandle, Focusable, Pixels, Role, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, Div, Empty, Entity, FocusHandle, Focusable, Pixels, Role, SharedString,
+    Window, div,
+};
+use project::Project;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ use ui::{
     Button, Checkbox, ChoiceCard, Color, Icon, IconName, IconSize, Label, LabelSize, ToggleState,
     prelude::*,
 };
+use workspace::Workspace;
 
 /// The editor context needed to offer the same @ and / completions as the
 /// message editor.
@@ -220,7 +223,10 @@ impl ElicitationFormState {
                     ElicitationFieldState::Boolean(schema.default.unwrap_or(false))
                 }
                 acp::ElicitationPropertySchema::Array(schema) => {
-                    if !matches!(schema.items, acp::MultiSelectItems::String(_) | acp::MultiSelectItems::Titled(_)) {
+                    if !matches!(
+                        schema.items,
+                        acp::MultiSelectItems::String(_) | acp::MultiSelectItems::Titled(_)
+                    ) {
                         continue;
                     }
                     ElicitationFieldState::MultiSelect(
@@ -2190,7 +2196,9 @@ impl<'a> ElicitationCard<'a> {
             .border_1()
             .border_color(border_color)
             .overflow_hidden()
-            .when_some(max_height, |this, max_height| this.max_h(max_height).min_h_0())
+            .when_some(max_height, |this, max_height| {
+                this.max_h(max_height).min_h_0()
+            })
             .child(
                 h_flex()
                     .h_8()

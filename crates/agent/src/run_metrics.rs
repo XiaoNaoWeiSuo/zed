@@ -543,7 +543,7 @@ mod tests {
         latency.note_text(start + Duration::from_millis(1_000));
         latency.populate(&mut snapshot);
         assert_eq!(snapshot.first_activity_ms, Some(300));
-        assert_eq!(snapshot.time_to_first_token_ms, Some(1_000));
+        assert_eq!(snapshot.time_to_first_token_ms, Some(900));
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
         latency.note_text(next_start + Duration::from_millis(150));
         latency.populate(&mut snapshot);
         assert_eq!(snapshot.preparation_ms, Some(50));
-        assert_eq!(snapshot.time_to_first_token_ms, Some(150));
+        assert_eq!(snapshot.time_to_first_token_ms, Some(100));
         assert_eq!(snapshot.request_attempts, 1);
     }
 

@@ -116,16 +116,18 @@ impl SessionCapabilities {
         self.available_commands
             .iter()
             .filter_map(|command| {
-                let acp_v2::AvailableCommand::Command(command) = command else { return None; };
+                let acp_v2::AvailableCommand::Command(command) = command else {
+                    return None;
+                };
                 Some(AvailableCommand {
-                name: command.name.clone().into(),
-                description: command.description.clone().into(),
-                requires_argument: matches!(
-                    command.input,
-                    Some(acp_v2::AvailableCommandInput::Text(_))
-                ),
-                source: None,
-                category: acp_thread::command_category_from_meta(&command.meta),
+                    name: command.name.clone().into(),
+                    description: command.description.clone().into(),
+                    requires_argument: matches!(
+                        command.input,
+                        Some(acp_v2::AvailableCommandInput::Text(_))
+                    ),
+                    source: None,
+                    category: acp_thread::command_category_from_meta(&command.meta),
                 })
             })
             .collect()
@@ -872,7 +874,11 @@ impl MessageEditor {
         skills
             .iter()
             .map(|skill| format!("/{}:{}", skill.source, skill.name))
-            .chain(commands.iter().map(|command| format!("/{}", command.name())))
+            .chain(
+                commands
+                    .iter()
+                    .map(|command| format!("/{}", command.name())),
+            )
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -2482,7 +2488,9 @@ mod tests {
         };
         let session_capabilities = SessionCapabilities::new(
             acp_v2::PromptCapabilities::default(),
-            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "Get help"))],
+            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                "help", "Get help",
+            ))],
             vec![skill],
         );
 
@@ -2498,9 +2506,11 @@ mod tests {
         let session_capabilities = SessionCapabilities::new(
             acp_v2::PromptCapabilities::default(),
             vec![
-                acp_v2::AvailableCommand::Command(acp_v2::Command::new("compact", "Built-in").meta(
-                    acp_thread::meta_with_command_category(acp_thread::CommandCategory::Native),
-                )),
+                acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new("compact", "Built-in").meta(
+                        acp_thread::meta_with_command_category(acp_thread::CommandCategory::Native),
+                    ),
+                ),
                 acp_v2::AvailableCommand::Command(acp_v2::Command::new("deploy", "MCP").meta(
                     acp_thread::meta_with_command_category(acp_thread::CommandCategory::Mcp),
                 )),
@@ -2577,7 +2587,9 @@ mod tests {
         // `/:<name>`); project-local skills carry their worktree root
         // name. The empty-scope encoding means a worktree literally
         // named `global` no longer collides with the global source.
-        let commands = vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "Get help"))];
+        let commands = vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+            "help", "Get help",
+        ))];
         let skills = vec![make_skill("deploy", ""), make_skill("deploy", "zed")];
         let no_skills = Vec::new();
 
@@ -2953,9 +2965,9 @@ mod tests {
         assert!(error_message.contains("Available commands for Claude Agent: none"));
 
         // Now simulate Claude providing its list of available commands (which doesn't include file)
-        session_capabilities
-            .write()
-            .set_available_commands(vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "Get help"))]);
+        session_capabilities.write().set_available_commands(vec![
+            acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "Get help")),
+        ]);
 
         // Test that unsupported slash commands trigger an error when we have a list of available commands
         editor.update_in(cx, |editor, window, cx| {
@@ -3072,10 +3084,17 @@ mod tests {
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
             acp_v2::PromptCapabilities::default(),
             vec![
-                acp_v2::AvailableCommand::Command(acp_v2::Command::new("quick-math", "2 + 2 = 4 - 1 = 3")),
-                acp_v2::AvailableCommand::Command(acp_v2::Command::new("say-hello", "Say hello to whoever you want").input(
-                    acp_v2::AvailableCommandInput::Text(acp_v2::TextCommandInput::new("<name>")),
+                acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                    "quick-math",
+                    "2 + 2 = 4 - 1 = 3",
                 )),
+                acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new("say-hello", "Say hello to whoever you want").input(
+                        acp_v2::AvailableCommandInput::Text(acp_v2::TextCommandInput::new(
+                            "<name>",
+                        )),
+                    ),
+                ),
             ],
         )));
 
@@ -3354,7 +3373,10 @@ mod tests {
 
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
             acp_v2::PromptCapabilities::default(),
-            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new("hello", "Say hello"))],
+            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                "hello",
+                "Say hello",
+            ))],
         )));
 
         // Track every event emitted by the message editor across the

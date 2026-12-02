@@ -659,7 +659,9 @@ impl FakeTerminalHandle {
         let (exit_sender, _exit_receiver) = futures::channel::oneshot::channel();
 
         let wait_for_exit = cx
-            .spawn(async move |_cx| acp_v2::TerminalExitStatus::new().exit_code(exit_code))
+            .spawn(async move |_cx| {
+                acp_v2::TerminalExitStatus::new().exit_code(i64::from(exit_code))
+            })
             .shared();
 
         Self {
@@ -4668,6 +4670,12 @@ async fn test_prompt_too_large_marks_token_usage_exceeded(cx: &mut TestAppContex
         ..
     } = setup(cx, TestModel::Fake).await;
 
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        settings.auto_compact.enabled = false;
+        AgentSettings::override_global(settings, cx);
+    });
+
     thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["Message 1"], cx)
@@ -6913,12 +6921,13 @@ async fn test_ask_user_elicitation_references_scoped_tool_call_id(cx: &mut TestA
         thread.respond_to_elicitation(
             &elicitation_id,
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-                acp_v2::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([
-                    (
+                acp_v2::ElicitationAcceptAction::new().content(
+                    std::iter::once((
                         "other".to_string(),
                         acp_v2::ElicitationContentValue::from("delve into src"),
-                    ),
-                ])),
+                    ))
+                    .collect::<agent_client_protocol::schema::IndexMap<_, _>>(),
+                ),
             )),
             cx,
         );
@@ -7072,7 +7081,8 @@ async fn run_deferred_question_scenario(timing: DeferredResponseTiming, cx: &mut
                 &elicitation_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        std::collections::BTreeMap::from([("choice".into(), "B".into())]),
+                        std::iter::once(("choice".into(), "B".into()))
+                            .collect::<agent_client_protocol::schema::IndexMap<_, _>>(),
                     ),
                 )),
                 cx,
@@ -8507,6 +8517,7 @@ async fn test_max_subagent_depth_prevents_tool_registration(cx: &mut TestAppCont
         thread.set_subagent_context(SubagentContext {
             parent_thread_id: acp_v2::SessionId::new("parent-id"),
             depth: MAX_SUBAGENT_DEPTH - 1,
+            outcomes: Vec::new(),
         });
         thread
     });

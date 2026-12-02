@@ -66,7 +66,7 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
-    expanded_tool_groups: HashSet<acp_v2::ToolCallId>,
+    expanded_compact_groups: HashSet<usize>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
@@ -92,7 +92,7 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
-            expanded_tool_groups: HashSet::default(),
+            expanded_compact_groups: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
     }
@@ -101,18 +101,18 @@ impl EntryViewState {
         self.expanded_tool_calls.contains(tool_call_id)
     }
 
-    pub(crate) fn is_tool_group_expanded(&self, id: &acp_v2::ToolCallId) -> bool {
-        self.expanded_tool_groups.contains(id)
-    }
-
-    pub(crate) fn toggle_tool_group(&mut self, id: acp_v2::ToolCallId) {
-        if !self.expanded_tool_groups.remove(&id) {
-            self.expanded_tool_groups.insert(id);
-        }
-    }
-
     pub(crate) fn is_tool_call_content_visible(&self, tool_call: &ToolCall) -> bool {
         self.is_tool_call_expanded(&tool_call.id) || tool_call.authorization_id().is_some()
+    }
+
+    pub(crate) fn is_compact_group_expanded(&self, entry_ix: usize) -> bool {
+        self.expanded_compact_groups.contains(&entry_ix)
+    }
+
+    pub(crate) fn toggle_compact_group(&mut self, entry_ix: usize) {
+        if !self.expanded_compact_groups.remove(&entry_ix) {
+            self.expanded_compact_groups.insert(entry_ix);
+        }
     }
 
     pub(crate) fn is_activity_expanded(&self, key: (usize, usize)) -> bool {
@@ -655,7 +655,11 @@ impl EntryViewState {
 
     pub fn remove(&mut self, range: Range<usize>) {
         self.entries.drain(range.clone());
-        self.expanded_tool_groups.clear();
+        self.expanded_compact_groups = self
+            .expanded_compact_groups
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
 
         self.expanded_compactions = self
             .expanded_compactions

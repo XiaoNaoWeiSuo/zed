@@ -12225,16 +12225,15 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 7, cx),
-                None
+                Some(start + 7..start + 10)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 8, cx),
-                None,
-                "thinking keeps its own display and never joins the tool group"
+                Some(start + 7..start + 10)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 9, cx),
-                None
+                Some(start + 7..start + 10)
             );
         });
     }
@@ -12418,7 +12417,11 @@ pub(crate) mod tests {
         );
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
-            assert!(view.entry_view_state.read(cx).is_tool_group_expanded(&id))
+            assert!(
+                view.entry_view_state
+                    .read(cx)
+                    .is_compact_group_expanded(index)
+            )
         });
         let tool_selector: &'static str =
             Box::leak(format!("tool-call-{}-standalone", id.0).into_boxed_str());
@@ -12430,7 +12433,12 @@ pub(crate) mod tests {
         );
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
-            assert!(!view.entry_view_state.read(cx).is_tool_group_expanded(&id))
+            assert!(
+                !view
+                    .entry_view_state
+                    .read(cx)
+                    .is_compact_group_expanded(index)
+            )
         });
         view.update_in(cx, |view, window, cx| {
             view.toggle_search(&crate::ToggleSearch, window, cx)

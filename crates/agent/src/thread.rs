@@ -5796,7 +5796,8 @@ impl Thread {
                     this.latency.note_activity(now);
                     match &event {
                         LanguageModelCompletionEvent::Text(text) if !text.is_empty() => {
-                            this.latency.note_request_text(now);
+                            // Compaction output is internal and must not count as
+                            // the first user-visible response token.
                             this.throughput.record_token(now);
                         }
                         LanguageModelCompletionEvent::Thinking { text, .. } if !text.is_empty() => {
@@ -11302,11 +11303,13 @@ mod tests {
                     .expect("pending after compaction"),
             );
             assert_eq!(context["questions"]["entries"][0]["state"], "pending");
-            let response = acp_v2::CreateElicitationResponse::new(
-                acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
-                    BTreeMap::from([("direction".into(), "private answer".into())]),
-                )),
-            );
+            let response =
+                acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                    acp_v2::ElicitationAcceptAction::new().content(
+                        std::iter::once(("direction".into(), "private answer".into()))
+                            .collect::<agent_client_protocol::schema::IndexMap<_, _>>(),
+                    ),
+                ));
             thread
                 .receive_deferred_response("pending-decision", &response, cx)
                 .expect("response");
@@ -14664,7 +14667,7 @@ mod tests {
         assert!(text.contains("not an answer"));
         restored.update(cx, |thread, cx| {
             let response = acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-                acp_v2::ElicitationAcceptAction::new().content(BTreeMap::from([("direction".into(), "B".into())])),
+                acp_v2::ElicitationAcceptAction::new().content(std::iter::once(("direction".into(), "B".into())).collect::<agent_client_protocol::schema::IndexMap<_, _>>()),
             ));
             thread.receive_deferred_response("decision", &response, cx).expect("response");
             thread.prepare_local_turn(cx);

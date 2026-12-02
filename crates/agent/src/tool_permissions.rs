@@ -643,6 +643,7 @@ mod tests {
             },
             thinking_display: Default::default(),
             message_detail: Default::default(),
+            user_message_layout: Default::default(),
         }
     }
 

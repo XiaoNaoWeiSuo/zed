@@ -776,7 +776,7 @@ mod tests {
             locations.iter().any(|location| {
                 location.path.0.to_string_lossy().replace('\\', "/")
                     == path!("/root/src/alpha.txt").replace('\\', "/")
-                    && location.line == Some(1)
+                    && location.line == Some(std::num::NonZeroU32::new(1).unwrap())
             }),
             "missing location for alpha.txt, got: {locations:?}"
         );
@@ -784,7 +784,7 @@ mod tests {
             locations.iter().any(|location| {
                 location.path.0.to_string_lossy().replace('\\', "/")
                     == path!("/root/beta.txt").replace('\\', "/")
-                    && location.line == Some(1)
+                    && location.line == Some(std::num::NonZeroU32::new(1).unwrap())
             }),
             "missing location for beta.txt, got: {locations:?}"
         );

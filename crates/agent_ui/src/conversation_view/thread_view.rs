@@ -9194,6 +9194,27 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    fn is_compact_thinking(message: &acp_thread::AssistantMessage, cx: &App) -> bool {
+        !message.is_subagent_output
+            && !message.indented
+            && !message.chunks.is_empty()
+            && message.chunks.iter().all(|chunk| {
+                matches!(chunk, AssistantMessageChunk::Thought { block, .. }
+                    if block.visible_content(cx))
+            })
+    }
+
+    fn is_compact_activity(message: &acp_thread::AssistantMessage, cx: &App) -> bool {
+        !message.is_subagent_output
+            && !message.indented
+            && !message.chunks.is_empty()
+            && message.chunks.iter().all(|chunk| {
+                matches!(chunk, AssistantMessageChunk::Message { block, .. }
+                    if chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity
+                        && block.visible_content(cx))
+            })
+    }
+
     fn can_fold_compact_entries(&self, cx: &App) -> bool {
         AgentSettings::get_global(cx).message_detail == settings::AgentMessageDetail::Compact
             && !self.thread_search_visible
@@ -9210,24 +9231,19 @@ impl ThreadView {
         index: usize,
         cx: &App,
     ) -> Option<std::ops::Range<usize>> {
-        let is_completed_tool = |entry: &AgentThreadEntry| {
+        let is_tool_action = |entry: &AgentThreadEntry| {
             matches!(entry, AgentThreadEntry::ToolCall(call)
-            if call.status() == ToolCallStatus::Completed && !call.is_subagent()
-                && call.terminals().all(|terminal| terminal.read(cx).output().is_none_or(|output|
-                    output.exit_status.exit_code.is_none_or(|code| code == 0) && output.exit_status.signal.is_none())))
+                if call.status() == ToolCallStatus::Completed
+                    && !call.is_subagent()
+                    && call.terminals().all(|terminal| terminal.read(cx).output().is_none_or(|output|
+                        output.exit_status.exit_code.is_none_or(|code| code == 0)
+                            && output.exit_status.signal.is_none())))
         };
         let eligible = |index: usize| match entries.get(index) {
             Some(AgentThreadEntry::AssistantMessage(message)) => {
-                !message.is_subagent_output
-                    && !message.indented
-                    && !message.chunks.is_empty()
-                    && message.chunks.iter().all(|chunk| {
-                        matches!(chunk, AssistantMessageChunk::Message { block, .. }
-                            if chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity
-                                && block.visible_content(cx))
-                    })
+                Self::is_compact_thinking(message, cx) || Self::is_compact_activity(message, cx)
             }
-            Some(entry) => is_completed_tool(entry),
+            Some(entry) => is_tool_action(entry),
             None => false,
         };
         if !eligible(index) {
@@ -9241,11 +9257,11 @@ impl ThreadView {
         while eligible(end) {
             end += 1;
         }
-        (end - start > 1
-            && entries
-                .get(start..end)
-                .is_some_and(|entries| entries.iter().any(is_completed_tool)))
-        .then_some(start..end)
+        (entries
+            .get(start..end)
+            .is_some_and(|entries| entries.iter().any(is_tool_action))
+            && end > start)
+            .then_some(start..end)
     }
 
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
@@ -9310,50 +9326,81 @@ impl ThreadView {
                         if index != range.start {
                             return Empty.into_any_element();
                         }
-                        let Some(first) = entries
+                        let group_icon = entries
                             .iter()
                             .skip(range.start)
                             .take(range.end - range.start)
                             .find_map(|entry| match entry {
-                                AgentThreadEntry::ToolCall(call) => Some(call),
+                                AgentThreadEntry::AssistantMessage(message)
+                                    if Self::is_compact_thinking(message, cx) =>
+                                {
+                                    Some(IconName::ToolThink)
+                                }
+                                AgentThreadEntry::ToolCall(call) => Some(match call.kind() {
+                                    acp_v2::ToolKind::Read => IconName::Book,
+                                    acp_v2::ToolKind::Edit => IconName::ToolPencil,
+                                    acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
+                                    acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
+                                    acp_v2::ToolKind::Search => IconName::ToolSearch,
+                                    acp_v2::ToolKind::Execute => IconName::ToolTerminal,
+                                    acp_v2::ToolKind::Think => IconName::ToolThink,
+                                    acp_v2::ToolKind::Fetch => IconName::ToolWeb,
+                                    acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
+                                    _ => IconName::ToolHammer,
+                                }),
                                 _ => None,
                             })
-                        else {
-                            return Empty.into_any_element();
+                            .unwrap_or(IconName::ToolThink);
+                        let expanded = {
+                            let state = this.entry_view_state.read(cx);
+                            state.is_compact_group_expanded(range.start)
+                                || entries
+                                    .iter()
+                                    .skip(range.start)
+                                    .take(range.end - range.start)
+                                    .any(|entry| {
+                                        matches!(entry, AgentThreadEntry::ToolCall(call)
+                                            if state.is_tool_call_expanded(&call.id))
+                                    })
                         };
-                        let id = first.id.clone();
-                        let expanded = this.entry_view_state.read(cx).is_tool_group_expanded(&id);
                         let count = entries
                             .iter()
                             .skip(range.start)
                             .take(range.end - range.start)
-                            .filter(|entry| matches!(entry, AgentThreadEntry::ToolCall(_)))
-                            .count();
+                            .map(|entry| match entry {
+                                AgentThreadEntry::AssistantMessage(message)
+                                    if Self::is_compact_thinking(message, cx)
+                                        || Self::is_compact_activity(message, cx) =>
+                                {
+                                    message
+                                        .chunks
+                                        .iter()
+                                        .filter(|chunk| match chunk {
+                                            AssistantMessageChunk::Message { block, .. }
+                                            | AssistantMessageChunk::Thought { block, .. } => {
+                                                block.visible_content(cx)
+                                            }
+                                        })
+                                        .count()
+                                }
+                                AgentThreadEntry::ToolCall(_) => 1,
+                                _ => 0,
+                            })
+                            .sum::<usize>();
                         let group_range = range.clone();
-                        let group_icon = match first.kind() {
-                            acp_v2::ToolKind::Read => IconName::Book,
-                            acp_v2::ToolKind::Edit => IconName::ToolPencil,
-                            acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
-                            acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
-                            acp_v2::ToolKind::Search => IconName::ToolSearch,
-                            acp_v2::ToolKind::Execute => IconName::ToolTerminal,
-                            acp_v2::ToolKind::Think => IconName::ToolThink,
-                            acp_v2::ToolKind::Fetch => IconName::ToolWeb,
-                            acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
-                            _ => IconName::ToolHammer,
-                        };
                         let header = Self::message_disclosure(
                             ("tool-group", index),
                             format!(
                                 "Tool activity · {count} {}",
-                                if count == 1 { "call" } else { "calls" }
+                                if count == 1 { "action" } else { "actions" }
                             ),
                             group_icon,
                             expanded,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.entry_view_state
-                                .update(cx, |state, _| state.toggle_tool_group(id.clone()));
+                            this.entry_view_state.update(cx, |state, _| {
+                                state.toggle_compact_group(group_range.start)
+                            });
                             this.list_state.remeasure_items(group_range.clone());
                             cx.notify();
                         }));

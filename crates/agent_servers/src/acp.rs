@@ -496,6 +496,7 @@ pub struct AcpSession {
     thread: WeakEntity<AcpThread>,
     /// The root of an announced child session controls when the child is addressable.
     subagent_root: Option<acp_v2::SessionId>,
+    subagent_directories: SubagentDirectories,
     replay: Option<Rc<RefCell<SessionReplay>>>,
     suppress_abort_err: bool,
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
@@ -830,6 +831,83 @@ fn close_undelivered_session(
         .log_err();
 }
 
+#[derive(Default)]
+struct SubagentDirectories {
+    cwd: Option<PathBuf>,
+    additional_directories: Option<Vec<PathBuf>>,
+}
+
+fn effective_session_directories(
+    thread: &Entity<AcpThread>,
+    sessions: &HashMap<acp_v2::SessionId, AcpSession>,
+    cx: &App,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let thread = thread.read(cx);
+    let Some(parent_id) = thread.parent_session_id() else {
+        let Some(work_dirs) = thread.work_dirs() else {
+            return (None, Vec::new());
+        };
+        let mut paths = work_dirs.ordered_paths().cloned();
+        return (paths.next(), paths.collect());
+    };
+    let (cwd, additional_directories) = sessions
+        .get(parent_id)
+        .and_then(|parent| parent.thread.upgrade())
+        .map(|parent| effective_session_directories(&parent, sessions, cx))
+        .unwrap_or_default();
+    if let Some(session) = sessions.get(thread.session_id()) {
+        let overrides = &session.subagent_directories;
+        (
+            overrides.cwd.clone().or(cwd),
+            overrides
+                .additional_directories
+                .clone()
+                .unwrap_or(additional_directories),
+        )
+    } else {
+        (cwd, additional_directories)
+    }
+}
+
+fn update_subagent_directories(
+    subagent: &Entity<AcpThread>,
+    update: &acp_v2::SubagentUpdate,
+    sessions: &RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
+    cx: &mut App,
+) -> Result<()> {
+    let directory_updates = {
+        let mut sessions = sessions.borrow_mut();
+        let directories = &mut sessions
+            .get_mut(&update.session_id)
+            .context("Subagent session was released")?
+            .subagent_directories;
+        if let Some(cwd) = update.cwd.as_opt_ref() {
+            directories.cwd = cwd.map(|path| path.0.clone());
+        }
+        if let Some(additional_directories) = update.additional_directories.as_opt_ref() {
+            directories.additional_directories = additional_directories
+                .map(|paths| paths.iter().map(|path| path.0.clone()).collect());
+        }
+        let mut directory_updates = Vec::new();
+        let mut descendants = vec![subagent.clone()];
+        while let Some(thread) = descendants.pop() {
+            let (cwd, additional_directories) =
+                effective_session_directories(&thread, &sessions, cx);
+            let work_dirs = cwd.map(|cwd| work_dirs_from_session_info(cwd, additional_directories));
+            let current_thread = thread.read(cx);
+            descendants.extend(current_thread.subagents().cloned());
+            if current_thread.work_dirs() != work_dirs.as_ref() {
+                directory_updates.push((thread, work_dirs));
+            }
+        }
+        directory_updates
+    };
+    for (thread, work_dirs) in directory_updates {
+        thread.update(cx, |thread, cx| thread.set_work_dirs(work_dirs, cx));
+    }
+    Ok(())
+}
+
 /// Applies a `subagent_update` received on `parent`'s stream. The first update for a
 /// session announces it: Lin creates its thread, routes the session's traffic on this
 /// connection, and hands the thread to the parent. Later updates patch the association.
@@ -847,6 +925,9 @@ fn apply_subagent_update(
         subagent.update(cx, |subagent, cx| {
             subagent.update_subagent_association(update, cx)
         })?;
+        if !update.cwd.is_undefined() || !update.additional_directories.is_undefined() {
+            update_subagent_directories(&subagent, update, sessions, cx)?;
+        }
         return Ok(subagent);
     }
     // Announcing any other session this connection routes, including the parent itself,
@@ -924,6 +1005,7 @@ fn apply_subagent_update(
         AcpSession {
             thread: subagent.downgrade(),
             subagent_root: Some(subagent_root),
+            subagent_directories: SubagentDirectories::default(),
             replay,
             suppress_abort_err: false,
             session_modes: None,
@@ -932,6 +1014,7 @@ fn apply_subagent_update(
             _release_subscription: release_subscription,
         },
     );
+    update_subagent_directories(&subagent, update, sessions, cx)?;
     parent.update(cx, |parent, cx| {
         parent.register_subagent(subagent.clone(), cx)
     });

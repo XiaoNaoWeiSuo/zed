@@ -702,6 +702,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
     let tool_names = [
         "apply_code_action",
         "ask_user",
+        "help",
         "copy_path",
         "create_directory",
         "create_thread",
@@ -713,6 +714,9 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "find_references",
         "get_code_actions",
         "go_to_definition",
+        "manage_goal",
+        "inspect_tool_result",
+        "project_checkpoint",
         "grep",
         "list_agents_and_models",
         "list_directory",

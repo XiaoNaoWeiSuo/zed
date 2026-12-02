@@ -805,6 +805,7 @@ impl AcpV2Connection {
             AcpSession {
                 thread: thread.downgrade(),
                 subagent_root: None,
+                subagent_directories: Default::default(),
                 replay: None,
                 suppress_abort_err: false,
                 session_modes: None,
@@ -4850,10 +4851,11 @@ done
             assert_eq!(thread.session_info().title.as_deref(), Some("Early title"));
             assert!(thread.to_markdown(cx).contains("Early content"));
             let (_, tool) = thread.tool_call(&"early-tool".into()).expect("early tool");
-            let [content] = tool.content() else {
-                panic!("the chunk continues the text block");
+            let [prefix, suffix] = tool.content() else {
+                panic!("the chunk appends a separate content item");
             };
-            assert_eq!(content.to_markdown(cx), "tool prefixtool suffix");
+            assert_eq!(prefix.to_markdown(cx), "tool prefix");
+            assert_eq!(suffix.to_markdown(cx), "tool suffix");
             let terminal = thread
                 .terminal("early-terminal".into())
                 .expect("early terminal");

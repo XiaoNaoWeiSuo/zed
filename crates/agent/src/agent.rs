@@ -1935,10 +1935,9 @@ impl NativeAgent {
             };
 
             let mut command =
-                acp_v2::Command::new(name, prompt.description.clone().unwrap_or_default())
-                    .meta(acp_thread::meta_with_command_category(
-                        acp_thread::CommandCategory::Mcp,
-                    ));
+                acp_v2::Command::new(name, prompt.description.clone().unwrap_or_default()).meta(
+                    acp_thread::meta_with_command_category(acp_thread::CommandCategory::Mcp),
+                );
 
             match prompt.arguments.as_deref() {
                 Some([arg]) => {
@@ -6565,7 +6564,10 @@ mod internal_tests {
         let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
         let unknown = acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
             "_future",
-            agent_client_protocol::schema::IndexMap::from([("payload".into(), json!("private-payload"))]),
+            agent_client_protocol::schema::IndexMap::from([(
+                "payload".into(),
+                json!("private-payload"),
+            )]),
         ));
 
         for text in ["ordinary prompt", "/compact"] {
@@ -6934,7 +6936,10 @@ mod internal_tests {
                     &entry_id,
                     acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                         acp_v2::ElicitationAcceptAction::new().content(
-                            agent_client_protocol::schema::IndexMap::from([("choice".into(), answer.into())]),
+                            agent_client_protocol::schema::IndexMap::from([(
+                                "choice".into(),
+                                answer.into(),
+                            )]),
                         ),
                     )),
                     cx,
@@ -8896,7 +8901,7 @@ mod internal_tests {
 
         acp_thread.read_with(cx, |thread, _cx| {
             let commands = thread.available_commands();
-            let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+            let names: Vec<&str> = commands.iter().map(|c| c.name()).collect();
             assert!(
                 !names.contains(&"visible-skill"),
                 "skills should not be exposed as ACP slash commands: {names:?}"
@@ -9013,7 +9018,7 @@ mod internal_tests {
                     .collect::<Vec<_>>()
             );
             let commands = acp_thread.read(cx).available_commands();
-            let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+            let names: Vec<&str> = commands.iter().map(|c| c.name()).collect();
             assert!(
                 !names.contains(&"my-skill"),
                 "untrusted skill leaked into slash commands: {names:?}"
@@ -11085,7 +11090,10 @@ mod internal_tests {
                 &entry_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        agent_client_protocol::schema::IndexMap::from([("direction".into(), "B".into())]),
+                        agent_client_protocol::schema::IndexMap::from([(
+                            "direction".into(),
+                            "B".into(),
+                        )]),
                     ),
                 )),
                 cx,
@@ -11352,7 +11360,10 @@ mod internal_tests {
                 &entry_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        agent_client_protocol::schema::IndexMap::from([("choice".into(), "Stop".into())]),
+                        agent_client_protocol::schema::IndexMap::from([(
+                            "choice".into(),
+                            "Stop".into(),
+                        )]),
                     ),
                 )),
                 cx,

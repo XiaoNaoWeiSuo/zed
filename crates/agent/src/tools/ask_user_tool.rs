@@ -474,7 +474,10 @@ mod tests {
     fn accept_with(
         entries: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> acp_v2::CreateElicitationResponse {
-        let content: agent_client_protocol::schema::IndexMap<String, acp_v2::ElicitationContentValue> = entries
+        let content: agent_client_protocol::schema::IndexMap<
+            String,
+            acp_v2::ElicitationContentValue,
+        > = entries
             .into_iter()
             .map(|(key, value)| {
                 (
