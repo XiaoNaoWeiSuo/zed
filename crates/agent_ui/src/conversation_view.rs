@@ -12189,6 +12189,12 @@ pub(crate) mod tests {
                 acp_v1::ToolCall::new("read_again", "Read again")
                     .status(acp_v1::ToolCallStatus::Completed),
             ),
+            acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                "One more task".into(),
+            )),
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                "Thinking without a tool call.".into(),
+            )),
         ] {
             thread.update(cx, |thread, cx| {
                 thread
@@ -12217,7 +12223,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 5, cx),
-                None
+                Some(start + 5..start + 6)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 6, cx),
@@ -12234,6 +12240,14 @@ pub(crate) mod tests {
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 9, cx),
                 Some(start + 7..start + 10)
+            );
+            assert_eq!(
+                ThreadView::completed_tool_group(entries, start + 10, cx),
+                None
+            );
+            assert_eq!(
+                ThreadView::completed_tool_group(entries, start + 11, cx),
+                Some(start + 11..start + 12)
             );
         });
     }
@@ -12348,7 +12362,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_compact_tool_groups_stop_at_incomplete_calls(cx: &mut TestAppContext) {
+    async fn test_compact_tool_groups_include_running_and_failed_calls(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation, cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
@@ -12381,19 +12395,19 @@ pub(crate) mod tests {
                 .expect("tool call");
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start, cx),
-                Some(start..start + 2)
+                Some(start..start + 4)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 1, cx),
-                Some(start..start + 2)
+                Some(start..start + 4)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 2, cx),
-                None
+                Some(start..start + 4)
             );
             assert_eq!(
                 ThreadView::completed_tool_group(entries, start + 3, cx),
-                None
+                Some(start..start + 4)
             );
         });
         cx.run_until_parked();

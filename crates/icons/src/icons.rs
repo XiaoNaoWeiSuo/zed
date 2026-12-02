@@ -52,6 +52,7 @@ pub enum IconName {
     Bitbucket,
     Blocks,
     Bookmark,
+    Brain,
     BoltFilled,
     BoltOutlined,
     Book,

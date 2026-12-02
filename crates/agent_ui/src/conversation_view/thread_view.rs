@@ -9194,25 +9194,33 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
-    fn is_compact_thinking(message: &acp_thread::AssistantMessage, cx: &App) -> bool {
-        !message.is_subagent_output
-            && !message.indented
-            && !message.chunks.is_empty()
-            && message.chunks.iter().all(|chunk| {
-                matches!(chunk, AssistantMessageChunk::Thought { block, .. }
-                    if block.visible_content(cx))
-            })
+    fn has_visible_thought(message: &AssistantMessage, cx: &App) -> bool {
+        message.chunks.iter().any(|chunk| {
+            matches!(chunk, AssistantMessageChunk::Thought { block, .. }
+                if block.visible_content(cx))
+        })
     }
 
-    fn is_compact_activity(message: &acp_thread::AssistantMessage, cx: &App) -> bool {
-        !message.is_subagent_output
-            && !message.indented
-            && !message.chunks.is_empty()
-            && message.chunks.iter().all(|chunk| {
-                matches!(chunk, AssistantMessageChunk::Message { block, .. }
-                    if chunk.purpose() == acp_thread::AssistantMessagePurpose::Activity
-                        && block.visible_content(cx))
-            })
+    fn compact_action_count(message: &AssistantMessage, cx: &App) -> usize {
+        if message.is_subagent_output || message.indented {
+            return 0;
+        }
+        let mut count = 0;
+        for chunk in &message.chunks {
+            match chunk {
+                AssistantMessageChunk::Thought { block, .. } => {
+                    count += usize::from(block.visible_content(cx));
+                }
+                AssistantMessageChunk::Message { block, .. } if block.visible_content(cx) => {
+                    if chunk.purpose() != acp_thread::AssistantMessagePurpose::Activity {
+                        return 0;
+                    }
+                    count += 1;
+                }
+                AssistantMessageChunk::Message { .. } => {}
+            }
+        }
+        count
     }
 
     fn can_fold_compact_entries(&self, cx: &App) -> bool {
@@ -9233,15 +9241,12 @@ impl ThreadView {
     ) -> Option<std::ops::Range<usize>> {
         let is_tool_action = |entry: &AgentThreadEntry| {
             matches!(entry, AgentThreadEntry::ToolCall(call)
-                if call.status() == ToolCallStatus::Completed
-                    && !call.is_subagent()
-                    && call.terminals().all(|terminal| terminal.read(cx).output().is_none_or(|output|
-                        output.exit_status.exit_code.is_none_or(|code| code == 0)
-                            && output.exit_status.signal.is_none())))
+                if call.status() != ToolCallStatus::WaitingForConfirmation
+                    && call.authorization_id().is_none())
         };
         let eligible = |index: usize| match entries.get(index) {
             Some(AgentThreadEntry::AssistantMessage(message)) => {
-                Self::is_compact_thinking(message, cx) || Self::is_compact_activity(message, cx)
+                Self::compact_action_count(message, cx) > 0
             }
             Some(entry) => is_tool_action(entry),
             None => false,
@@ -9257,11 +9262,14 @@ impl ThreadView {
         while eligible(end) {
             end += 1;
         }
-        (entries
-            .get(start..end)
-            .is_some_and(|entries| entries.iter().any(is_tool_action))
-            && end > start)
-            .then_some(start..end)
+        if end - start == 1
+            && let Some(AgentThreadEntry::AssistantMessage(message)) = entries.get(start)
+            && !Self::has_visible_thought(message, cx)
+        {
+            // A standalone activity message already has its own disclosure.
+            return None;
+        }
+        Some(start..end)
     }
 
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
@@ -9311,17 +9319,10 @@ impl ThreadView {
                 let thread = this.thread.read(cx);
                 let entries = thread.entries();
                 if let Some(entry) = entries.get(index) {
-                    let groupable_entries = match entries.split_last() {
-                        Some((AgentThreadEntry::AssistantMessage(_), previous))
-                            if thread.status() == ThreadStatus::Generating =>
-                        {
-                            previous
-                        }
-                        _ => entries,
-                    };
-                    if this.can_fold_compact_entries(cx)
-                        && let Some(range) =
-                            Self::completed_tool_group(groupable_entries, index, cx)
+                    if AgentSettings::get_global(cx).message_detail
+                        == settings::AgentMessageDetail::Compact
+                        && !this.thread_search_visible
+                        && let Some(range) = Self::completed_tool_group(entries, index, cx)
                     {
                         if index != range.start {
                             return Empty.into_any_element();
@@ -9332,9 +9333,9 @@ impl ThreadView {
                             .take(range.end - range.start)
                             .find_map(|entry| match entry {
                                 AgentThreadEntry::AssistantMessage(message)
-                                    if Self::is_compact_thinking(message, cx) =>
+                                    if Self::has_visible_thought(message, cx) =>
                                 {
-                                    Some(IconName::ToolThink)
+                                    Some(IconName::Brain)
                                 }
                                 AgentThreadEntry::ToolCall(call) => Some(match call.kind() {
                                     acp_v2::ToolKind::Read => IconName::Book,
@@ -9350,38 +9351,18 @@ impl ThreadView {
                                 }),
                                 _ => None,
                             })
-                            .unwrap_or(IconName::ToolThink);
-                        let expanded = {
-                            let state = this.entry_view_state.read(cx);
-                            state.is_compact_group_expanded(range.start)
-                                || entries
-                                    .iter()
-                                    .skip(range.start)
-                                    .take(range.end - range.start)
-                                    .any(|entry| {
-                                        matches!(entry, AgentThreadEntry::ToolCall(call)
-                                            if state.is_tool_call_expanded(&call.id))
-                                    })
-                        };
+                            .unwrap_or(IconName::ToolHammer);
+                        let expanded = this
+                            .entry_view_state
+                            .read(cx)
+                            .is_compact_group_expanded(range.start);
                         let count = entries
                             .iter()
                             .skip(range.start)
                             .take(range.end - range.start)
                             .map(|entry| match entry {
-                                AgentThreadEntry::AssistantMessage(message)
-                                    if Self::is_compact_thinking(message, cx)
-                                        || Self::is_compact_activity(message, cx) =>
-                                {
-                                    message
-                                        .chunks
-                                        .iter()
-                                        .filter(|chunk| match chunk {
-                                            AssistantMessageChunk::Message { block, .. }
-                                            | AssistantMessageChunk::Thought { block, .. } => {
-                                                block.visible_content(cx)
-                                            }
-                                        })
-                                        .count()
+                                AgentThreadEntry::AssistantMessage(message) => {
+                                    Self::compact_action_count(message, cx)
                                 }
                                 AgentThreadEntry::ToolCall(_) => 1,
                                 _ => 0,
@@ -9722,7 +9703,11 @@ impl ThreadView {
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
                                     self.render_thinking_block(
-                                        entry_ix, chunk_ix, block, window, cx,
+                                        (entry_ix, chunk_ix),
+                                        block,
+                                        fold_activity,
+                                        window,
+                                        cx,
                                     )
                                     .into_any_element()
                                 })
@@ -11147,17 +11132,21 @@ impl ThreadView {
 
     fn render_thinking_block(
         &self,
-        entry_ix: usize,
-        chunk_ix: usize,
+        key: (usize, usize),
         chunk: &acp_thread::MessageContent,
+        fold_activity: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let key = (entry_ix, chunk_ix);
-
+        let (entry_ix, chunk_ix) = key;
         let entry_view_state = self.entry_view_state.read(cx);
-        let (is_open, is_constrained) = entry_view_state.thinking_block_state(key, cx);
-        let should_auto_scroll = entry_view_state.is_auto_expanded_thinking_block(key);
+        let (is_open, is_constrained) = if fold_activity {
+            (entry_view_state.is_activity_expanded(key), false)
+        } else {
+            entry_view_state.thinking_block_state(key, cx)
+        };
+        let should_auto_scroll =
+            !fold_activity && entry_view_state.is_auto_expanded_thinking_block(key);
         let scroll_handle = entry_view_state
             .entry(entry_ix)
             .and_then(|entry| entry.scroll_handle_for_assistant_message_chunk(chunk_ix));
@@ -11169,9 +11158,16 @@ impl ThreadView {
         }
 
         let panel_background = cx.theme().colors().panel_background;
-        let header = Self::message_disclosure("thinking", "Thinking", IconName::ToolThink, is_open)
+        let header = Self::message_disclosure("thinking", "Thinking", IconName::Brain, is_open)
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_thinking_block_expansion(key, window, cx);
+                if fold_activity {
+                    this.entry_view_state
+                        .update(cx, |state, _| state.toggle_activity_expansion(key));
+                    this.list_state.remeasure_items(entry_ix..entry_ix + 1);
+                    cx.notify();
+                } else {
+                    this.toggle_thinking_block_expansion(key, window, cx);
+                }
             }));
 
         v_flex()
