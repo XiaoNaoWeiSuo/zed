@@ -14,13 +14,34 @@ use serde::{Deserialize, Serialize};
 
 /// Finds all references to a symbol across the project using the language server.
 ///
-/// Returns a list of locations where the symbol is referenced, including file paths, line numbers, and code snippets for each reference.
+/// - Returns a paginated list of locations where the symbol is referenced, including file paths, line numbers, and code snippets for each reference.
+/// - Use `offset` with the number of references already returned to request the next page.
 ///
 /// Before using this tool, use read_file or grep to find the exact symbol name and line number.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FindReferencesToolInput {
     /// The symbol to find references of.
     pub symbol: SymbolLocator,
+    /// Number of references to skip before returning results. Defaults to 0.
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum number of references to return. Clamped to 1–100. Defaults to 50.
+    #[serde(default = "default_results_per_page")]
+    pub results_per_page: usize,
+}
+
+const DEFAULT_RESULTS_PER_PAGE: usize = 50;
+const MAX_RESULTS_PER_PAGE: usize = 100;
+
+const fn default_results_per_page() -> usize {
+    DEFAULT_RESULTS_PER_PAGE
+}
+
+fn page_slice<T>(items: &[T], offset: usize, requested_page_size: usize) -> &[T] {
+    let start = offset.min(items.len());
+    let page_size = requested_page_size.clamp(1, MAX_RESULTS_PER_PAGE);
+    let end = start.saturating_add(page_size).min(items.len());
+    &items[start..end]
 }
 
 pub struct FindReferencesTool {
@@ -49,7 +70,20 @@ impl AgentTool for FindReferencesTool {
         _cx: &mut App,
     ) -> SharedString {
         if let Ok(input) = input {
-            format!("Find references to `{}`", input.symbol.symbol_name).into()
+            let page = input
+                .offset
+                .checked_div(input.results_per_page.clamp(1, MAX_RESULTS_PER_PAGE))
+                .unwrap_or_default()
+                .saturating_add(1);
+            if page > 1 {
+                format!(
+                    "Get page {page} of references to `{}`",
+                    input.symbol.symbol_name
+                )
+                .into()
+            } else {
+                format!("Find references to `{}`", input.symbol.symbol_name).into()
+            }
         } else {
             "Find references".into()
         }
@@ -130,13 +164,25 @@ impl AgentTool for FindReferencesTool {
                 ));
             }
 
+            let total_references = references.len();
+            let page_references = page_slice(&references, input.offset, input.results_per_page);
+
+            if page_references.is_empty() {
+                return Ok(format!(
+                    "No references found in the requested page. Found {total_references} total references to `{}`. Use offset values from 0 through {} to view them.",
+                    input.symbol.symbol_name,
+                    total_references.saturating_sub(1),
+                ));
+            }
+
             let mut output = format!(
-                "Found {} references to `{}`:\n",
-                references.len(),
-                input.symbol.symbol_name
+                "Found {total_references} total references to `{}`. Showing references {}-{}:\n",
+                input.symbol.symbol_name,
+                input.offset.saturating_add(1),
+                input.offset.saturating_add(page_references.len()),
             );
 
-            for location in &references {
+            for location in page_references {
                 let display = location
                     .buffer
                     .read_with(cx, |_, cx| LocationDisplay::from_location(location, cx));
@@ -145,5 +191,35 @@ impl AgentTool for FindReferencesTool {
 
             Ok(output)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_pages_are_bounded_and_do_not_overlap() {
+        let references = [0, 1, 2, 3, 4];
+        assert_eq!(page_slice(&references, 0, 2), &[0, 1]);
+        assert_eq!(page_slice(&references, 2, 2), &[2, 3]);
+        assert_eq!(page_slice(&references, 4, 2), &[4]);
+        assert_eq!(page_slice(&references, usize::MAX, 2), &[] as &[i32]);
+        assert_eq!(page_slice(&references, 0, 0), &[0]);
+        assert_eq!(page_slice(&references, 0, usize::MAX).len(), 5);
+    }
+
+    #[test]
+    fn reference_input_defaults_to_a_bounded_page() {
+        let input: FindReferencesToolInput = serde_json::from_value(serde_json::json!({
+            "symbol": {
+                "file_path": "src/main.rs",
+                "line": 1,
+                "symbol_name": "main"
+            }
+        }))
+        .expect("minimal references input should deserialize");
+        assert_eq!(input.offset, 0);
+        assert_eq!(input.results_per_page, DEFAULT_RESULTS_PER_PAGE);
     }
 }

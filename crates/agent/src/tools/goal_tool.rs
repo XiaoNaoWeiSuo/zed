@@ -69,6 +69,7 @@ pub struct GoalEvidenceSource {
 /// only when further progress requires user input or an external change. Model-requested
 /// pause, blocked, and resume transitions require user confirmation.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalToolInput {
     /// One of create, inspect, verify, complete, pause, resume, or blocked.
     pub action: String,
@@ -93,7 +94,7 @@ pub struct GoalToolInput {
     /// filled automatically for the corresponding criterion.
     #[serde(default)]
     pub criterion_evidence: Vec<GoalCriterionEvidenceInput>,
-    /// Required for verify. Use the original tool's argument schema and include all relevant source dependencies.
+    /// Required for verify. Put `dependencies` and `criterion_indices` inside this object. Use the original tool schema for `tool_input`.
     #[serde(default)]
     pub verification: Option<GoalVerificationInput>,
     /// Inspect a particular receipt, including an older one omitted from the default recent-5 view.
@@ -264,6 +265,34 @@ impl From<GoalToolOutput> for LanguageModelToolResultContent {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[test]
+    fn verification_rejects_misplaced_fields() {
+        let valid = serde_json::json!({
+            "action": "verify",
+            "verification": {
+                "tool_name": "read_file",
+                "tool_input": {"path": "README.md"},
+                "dependencies": ["README.md"],
+                "criterion_indices": [0]
+            }
+        });
+        assert!(serde_json::from_value::<GoalToolInput>(valid.clone()).is_ok());
+        for field in ["dependencies", "criterion_indices"] {
+            let mut invalid = valid.clone();
+            invalid[field] = invalid["verification"][field].clone();
+            let error = serde_json::from_value::<GoalToolInput>(invalid)
+                .expect_err("reject misplaced field");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown field `{field}`"))
+            );
+        }
+        let mut invalid = valid;
+        invalid["verification"]["criterion_index"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<GoalToolInput>(invalid).is_err());
+    }
 
     fn receipt(id: &str, criterion_indices: Vec<usize>) -> GoalVerificationReceipt {
         GoalVerificationReceipt {
@@ -879,7 +908,9 @@ impl AgentTool for GoalTool {
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         cx.spawn(async move |cx| {
-            let input = input.recv().await.map_err(GoalToolOutput::error)?;
+            let input = input.recv().await.map_err(|error| {
+                GoalToolOutput::error(format!("{error}. For verify, put dependencies and criterion_indices inside verification."))
+            })?;
             if input.action == "verify" {
                 let verification = input
                     .verification

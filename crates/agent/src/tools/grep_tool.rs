@@ -48,10 +48,10 @@ pub struct GrepToolInput {
     /// Do NOT specify a path here! This will only be matched against the code **content**.
     pub regex: String,
     /// A glob pattern for the paths of files to include in the search.
-    /// Supports standard glob patterns like "**/*.rs" or "frontend/src/**/*.ts".
+    /// The pattern is matched against the full project path, including its worktree root directory.
+    /// `*` and `**` follow globset semantics, while an exact path or path component can also match by prefix or suffix.
+    /// For example, use "frontend/src/**/*.ts" for a root named "frontend". A pattern such as "src/*.rs" does not match "root/src/main.rs" because it omits the root directory.
     /// If omitted, all files in the project will be searched.
-    ///
-    /// The glob pattern is matched against the full path including the project root directory.
     ///
     /// <example>
     /// If the project has the following root directories:
@@ -167,6 +167,10 @@ impl AgentTool for GrepTool {
             let input = input.recv().await.map_err(|error| {
                 structured_grep_error(ToolErrorCategory::InvalidInput, error)
             })?;
+
+            super::find_path_tool::wait_for_search_index(&project, &event_stream, cx)
+                .await
+                .map_err(|error| error.to_json_string())?;
 
             let results = cx.update(|cx| {
                 let path_style = project.read(cx).path_style(cx);
@@ -436,7 +440,7 @@ impl AgentTool for GrepTool {
             if matches_found == 0 {
                 Ok(match input.include_pattern.as_deref() {
                     Some(pattern) => format!(
-                        "No matches found. `include_pattern` `{pattern}` is matched against full project paths that start with a root directory, so a pattern like `src/*.rs` can match zero files. Zero matches may mean no matching files or no matching content; retry with a root-prefixed glob such as `**/{pattern}` to tell them apart."
+                        "No matches found. `include_pattern` `{pattern}` is matched against full project paths that start with a root directory, so a pattern like `src/*.rs` can match zero files. Zero matches may mean no matching files or no matching content; check the worktree root name, or omit the filter to distinguish a path mismatch from absent content."
                     ),
                     None => "No matches found".to_string(),
                 })

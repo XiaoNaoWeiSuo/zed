@@ -4,6 +4,7 @@ mod context_server_registry;
 mod copy_path_tool;
 mod create_directory_tool;
 mod create_thread_tool;
+mod cross_root_tool;
 mod delete_path_tool;
 mod diagnostics_tool;
 mod edit_file_tool;
@@ -80,6 +81,7 @@ pub use context_server_registry::*;
 pub use copy_path_tool::*;
 pub use create_directory_tool::*;
 pub use create_thread_tool::*;
+pub use cross_root_tool::*;
 pub use delete_path_tool::*;
 pub use diagnostics_tool::*;
 pub use edit_file_tool::*;
@@ -251,6 +253,7 @@ tools! {
     CopyPathTool => General,
     CreateDirectoryTool => General,
     CreateThreadTool => SiblingThreads,
+    CrossRootTool => General,
     DeletePathTool => General,
     DiagnosticsTool => General,
     EditFileTool => General,
@@ -446,12 +449,15 @@ mod tests {
     fn restricted_mode_policy_matches_catalog() {
         assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
         assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
+        assert!(!tool_allowed_in_restricted_mode(CrossRootTool::NAME));
         assert!(!tool_allowed_in_restricted_mode(
             ProjectCheckpointTool::NAME
         ));
 
         for name in ALL_TOOL_NAMES {
             let expected = ![
+                CreateThreadTool::NAME,
+                CrossRootTool::NAME,
                 FetchTool::NAME,
                 TerminalTool::NAME,
                 ProjectCheckpointTool::NAME,

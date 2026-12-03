@@ -4,23 +4,27 @@ use gpui::{App, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::rc::Rc;
 use std::sync::Arc;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStream, ToolInput};
+use crate::{
+    AgentTool, SiblingThreadObservation, SiblingThreadRequest, SiblingThreadSnapshot,
+    ThreadEnvironment, ToolCallEventStream, ToolInput, ToolPermissionDecision,
+    decide_permission_from_settings,
+};
+use settings::Settings as _;
 
 /// Create a new agent thread that runs in parallel with this one. Only use this
 /// after the user explicitly asks for or approves another thread. Pass `agent`
 /// and/or `model` to choose them explicitly; call `list_agents_and_models` for
 /// valid values, or omit both to use the user's defaults.
 ///
-/// The new thread appears in the agent sidebar just like a thread the user created
-/// themselves, and runs independently — you will NOT receive its output and you
-/// cannot interact with it afterwards. Use `spawn_agent` instead if you need the
-/// results back.
-///
-/// A successful call returns only the title, agent ID, and model used; there is
-/// currently no way to look up or control a sibling thread by session ID.
+/// The new thread appears in the agent sidebar and runs independently. Creation
+/// returns its `session_id` once the session has started. Use `action: "status"`
+/// or `action: "result"` with that ID and no creation fields to check its
+/// initial turn without sending another prompt. `result` includes the response
+/// when ready. If it is still running, continue other work before checking again.
+/// Use `spawn_agent` for delegated follow-ups or to wait for a result.
 ///
 /// ### When to use
 /// - The user explicitly asks you to create or start another thread.
@@ -61,13 +65,24 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct CreateThreadToolInput {
+    /// Create a sibling (default), check its progress, or retrieve its initial result.
+    #[serde(default)]
+    pub action: CreateThreadAction,
+
+    /// Session ID returned by a successful creation in this conversation.
+    /// Required for status and result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<acp::SessionId>,
+
     /// Short descriptive title for the new thread, shown in the sidebar
     /// (e.g., "Investigate flaky login test").
+    #[serde(default)]
     pub title: String,
 
     /// The initial prompt to send to the new thread. Include all the context the
     /// new agent needs — files, goals, constraints — because it has no access to
     /// the current conversation's history.
+    #[serde(default)]
     pub prompt: String,
 
     /// Optional agent ID to use. Omit to use the user's currently selected agent.
@@ -99,10 +114,20 @@ pub struct CreateThreadToolInput {
     pub base_ref: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateThreadAction {
+    #[default]
+    Create,
+    Status,
+    Result,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CreateThreadToolOutput {
     Success {
+        session_id: acp::SessionId,
         title: String,
         agent_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +137,11 @@ pub enum CreateThreadToolOutput {
         /// expectations). Present only when there's something to flag.
         #[serde(skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+    },
+    Observation {
+        session_id: acp::SessionId,
+        #[serde(flatten)]
+        snapshot: SiblingThreadSnapshot,
     },
     Error {
         error: String,
@@ -128,11 +158,15 @@ impl From<CreateThreadToolOutput> for LanguageModelToolResultContent {
 
 pub struct CreateThreadTool {
     environment: Rc<dyn ThreadEnvironment>,
+    observations: RefCell<HashMap<acp::SessionId, Rc<dyn SiblingThreadObservation>>>,
 }
 
 impl CreateThreadTool {
     pub fn new(environment: Rc<dyn ThreadEnvironment>) -> Self {
-        Self { environment }
+        Self {
+            environment,
+            observations: RefCell::default(),
+        }
     }
 }
 
@@ -146,13 +180,21 @@ impl AgentTool for CreateThreadTool {
         acp::ToolKind::Other
     }
 
+    fn allow_in_restricted_mode() -> bool {
+        false
+    }
+
     fn initial_title(
         &self,
         input: Result<Self::Input, serde_json::Value>,
         _cx: &mut App,
     ) -> SharedString {
         match input {
-            Ok(i) => format!("Create thread: {}", i.title).into(),
+            Ok(input) => match input.action {
+                CreateThreadAction::Create => format!("Create thread: {}", input.title).into(),
+                CreateThreadAction::Status => "Check sibling thread status".into(),
+                CreateThreadAction::Result => "Retrieve sibling thread result".into(),
+            },
             Err(value) => value
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -164,7 +206,7 @@ impl AgentTool for CreateThreadTool {
     fn run(
         self: Arc<Self>,
         input: ToolInput<Self::Input>,
-        _event_stream: ToolCallEventStream,
+        event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         cx.spawn(async move |cx| {
@@ -174,6 +216,63 @@ impl AgentTool for CreateThreadTool {
                 .map_err(|e| CreateThreadToolOutput::Error {
                     error: format!("Failed to receive tool input: {e}"),
                 })?;
+
+            let error = |error: &str| CreateThreadToolOutput::Error {
+                error: error.to_owned(),
+            };
+            if input.action != CreateThreadAction::Create {
+                let session_id = input.session_id.ok_or_else(|| error("session_id is required for status and result"))?;
+                if !input.title.is_empty() || !input.prompt.is_empty() || input.agent.is_some()
+                    || input.model.is_some() || input.use_new_worktree || input.worktree_name.is_some()
+                    || input.base_ref.is_some()
+                {
+                    return Err(error("Status and result accept only action and session_id"));
+                }
+                let mut snapshot = self.observations.borrow().get(&session_id)
+                    .ok_or_else(|| error("No sibling thread with this session_id was created by this conversation"))?
+                    .snapshot();
+                if input.action == CreateThreadAction::Status {
+                    snapshot.output = None;
+                }
+                return Ok(CreateThreadToolOutput::Observation { session_id, snapshot });
+            }
+            if input.session_id.is_some() || input.title.trim().is_empty() || input.prompt.trim().is_empty() {
+                return Err(error("Creation requires a nonempty title and prompt and does not accept a session_id"));
+            }
+            if !input.use_new_worktree && (input.worktree_name.is_some() || input.base_ref.is_some()) {
+                return Err(error("worktree_name and base_ref require use_new_worktree"));
+            }
+            let approval = cx.update(|cx| {
+                let values = vec![input.title.clone(), input.prompt.clone()];
+                if let ToolPermissionDecision::Deny(reason) = decide_permission_from_settings(
+                    Self::NAME,
+                    &values,
+                    agent_settings::AgentSettings::get_global(cx),
+                ) {
+                    return Err(CreateThreadToolOutput::Error { error: reason.to_string() });
+                }
+                let message = format!(
+                    "Agent: {}\nModel: {}\nNew worktree: {}\nWorktree name: {}\nBase ref: {}\n\nInitial prompt:\n{}",
+                    input.agent.as_deref().unwrap_or("workspace default"),
+                    input.model.as_deref().unwrap_or("agent default"),
+                    input.use_new_worktree,
+                    input.worktree_name.as_deref().unwrap_or("automatic"),
+                    input.base_ref.as_deref().unwrap_or("HEAD"),
+                    input.prompt,
+                );
+                Ok(event_stream.prompt_for_decision(
+                    Some(format!("Create sibling thread: {}", input.title)),
+                    Some(message),
+                    vec![
+                        acp::PermissionOption::new(acp::PermissionOptionId::new("create"), "Create thread", acp::PermissionOptionKind::AllowOnce),
+                        acp::PermissionOption::new(acp::PermissionOptionId::new("decline"), "Decline", acp::PermissionOptionKind::RejectOnce),
+                    ],
+                    cx,
+                ))
+            })?;
+            if approval.await.map_err(|cause| error(&cause.to_string()))? != acp::PermissionOptionId::new("create") {
+                return Err(error("The user declined to create a sibling thread"));
+            }
 
             let title: SharedString = input.title.clone().into();
             let request = SiblingThreadRequest {
@@ -188,16 +287,173 @@ impl AgentTool for CreateThreadTool {
 
             let task = self.environment.create_sibling_thread(request, cx);
             match task.await {
-                Ok(info) => Ok(CreateThreadToolOutput::Success {
-                    title: info.title.to_string(),
-                    agent_id: info.agent_id,
-                    model: info.model,
-                    warning: info.warning,
-                }),
+                Ok(info) => {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.observations.borrow_mut().entry(info.session_id.clone())
+                    {
+                        entry.insert(info.observation);
+                    } else {
+                        return Err(error("The agent reused a session ID. This sibling cannot be observed safely"));
+                    }
+                    Ok(CreateThreadToolOutput::Success {
+                        session_id: info.session_id,
+                        title: info.title.to_string(),
+                        agent_id: info.agent_id,
+                        model: info.model,
+                        warning: info.warning,
+                    })
+                }
                 Err(error) => Err(CreateThreadToolOutput::Error {
                     error: error.to_string(),
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SiblingThreadInfo, SiblingThreadState, SubagentHandle, TerminalHandle};
+    use acp_thread::{AgentModelId, SandboxWrap, SelectedPermissionOutcome};
+    use gpui::{AsyncApp, TestAppContext};
+    use serde_json::json;
+    use std::{cell::Cell, path::PathBuf};
+
+    struct TestObservation;
+
+    impl SiblingThreadObservation for TestObservation {
+        fn snapshot(&self) -> SiblingThreadSnapshot {
+            SiblingThreadSnapshot {
+                state: SiblingThreadState::Completed,
+                progress: Some("checked files".into()),
+                output: Some("initial response".into()),
+                error: None,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestEnvironment(Cell<usize>);
+
+    impl ThreadEnvironment for TestEnvironment {
+        fn create_terminal(
+            &self,
+            _: String,
+            _: Vec<(String, String)>,
+            _: Option<PathBuf>,
+            _: Option<u64>,
+            _: Option<SandboxWrap>,
+            _: &mut AsyncApp,
+        ) -> Task<Result<Rc<dyn TerminalHandle>>> {
+            Task::ready(Err(anyhow::anyhow!("unsupported")))
+        }
+
+        fn create_subagent(
+            &self,
+            _: String,
+            _: Option<AgentModelId>,
+            _: &mut App,
+        ) -> Result<Rc<dyn SubagentHandle>> {
+            anyhow::bail!("unsupported")
+        }
+
+        fn create_sibling_thread(
+            &self,
+            request: SiblingThreadRequest,
+            _: &mut AsyncApp,
+        ) -> Task<Result<SiblingThreadInfo>> {
+            self.0.set(self.0.get() + 1);
+            Task::ready(Ok(SiblingThreadInfo {
+                session_id: acp::SessionId::new("sibling"),
+                observation: Rc::new(TestObservation),
+                title: request.title,
+                agent_id: "test-agent".into(),
+                model: None,
+                warning: None,
+            }))
+        }
+    }
+
+    fn input(value: serde_json::Value) -> ToolInput<CreateThreadToolInput> {
+        ToolInput::resolved(
+            serde_json::from_value::<CreateThreadToolInput>(value).expect("valid tool input"),
+        )
+    }
+
+    #[gpui::test]
+    async fn sibling_observation_requires_approved_creation_and_stays_in_scope(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            agent_settings::AgentSettings::register(cx);
+        });
+        let environment = Rc::new(TestEnvironment::default());
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tool = Arc::new(CreateThreadTool::new(environment.clone()));
+        for (choice, kind) in [
+            ("decline", acp::PermissionOptionKind::RejectOnce),
+            ("create", acp::PermissionOptionKind::AllowOnce),
+        ] {
+            let (stream, mut events) = ToolCallEventStream::test();
+            let create = cx.update(|cx| {
+                tool.clone().run(
+                    input(json!({"title":"Test sibling","prompt":"Check files"})),
+                    stream,
+                    cx,
+                )
+            });
+            let authorization = events.expect_authorization().await;
+            assert_eq!(environment.0.get(), 0);
+            assert!(
+                authorization
+                    .response
+                    .send(SelectedPermissionOutcome::new(
+                        acp::PermissionOptionId::new(choice),
+                        kind
+                    ))
+                    .is_ok()
+            );
+            let result = create.await;
+            if choice == "decline" {
+                assert!(result.is_err());
+                assert_eq!(environment.0.get(), 0);
+            } else {
+                assert!(
+                    matches!(result, Ok(CreateThreadToolOutput::Success { session_id, .. }) if session_id == acp::SessionId::new("sibling"))
+                );
+            }
+        }
+        assert_eq!(environment.0.get(), 1);
+        for (action, output) in [("status", None), ("result", Some("initial response"))] {
+            let (stream, _events) = ToolCallEventStream::test();
+            let result = cx
+                .update(|cx| {
+                    tool.clone().run(
+                        input(json!({"action":action,"session_id":"sibling"})),
+                        stream,
+                        cx,
+                    )
+                })
+                .await;
+            assert!(
+                matches!(result, Ok(CreateThreadToolOutput::Observation { snapshot, .. }) if snapshot.state == SiblingThreadState::Completed && snapshot.output.as_deref() == output)
+            );
+        }
+        #[allow(clippy::arc_with_non_send_sync)]
+        let other = Arc::new(CreateThreadTool::new(environment.clone()));
+        let (stream, _events) = ToolCallEventStream::test();
+        assert!(
+            cx.update(|cx| other.run(
+                input(json!({"action":"result","session_id":"sibling"})),
+                stream,
+                cx
+            ))
+            .await
+            .is_err()
+        );
+        assert_eq!(environment.0.get(), 1);
     }
 }

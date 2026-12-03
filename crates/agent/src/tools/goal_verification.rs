@@ -15,12 +15,13 @@ use super::tool_permissions::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalVerificationInput {
     /// An enabled read, search, or terminal tool. Its usual permissions still apply.
     pub tool_name: String,
     /// Arguments matching that tool's schema.
     pub tool_input: serde_json::Value,
-    /// Project files or directories on which this check depends, including relevant manifests and configuration.
+    /// Relevant project files or directories, including manifests and configuration. The scan is limited to 64 MiB and 10,000 entries. Prefer narrow source paths.
     pub dependencies: Vec<String>,
     /// Zero-based indices of the success criteria this check covers. Omit when
     /// the goal has one criterion; multi-criterion receipts need this to be
@@ -189,7 +190,9 @@ pub(crate) async fn capture_goal_dependencies(
                     .context("Dependency size overflow")?;
                 ensure!(
                     total_bytes <= 64 * 1024 * 1024,
-                    "Dependency scan exceeds 64 MiB; choose narrower source dependencies"
+                    "Dependency scan exceeds 64 MiB at {} ({} bytes across declared dependencies); narrow verification.dependencies to the relevant source files or directories",
+                    path.display(),
+                    total_bytes
                 );
                 let bytes = filesystem.load_bytes(&canonical).await?;
                 let after = filesystem

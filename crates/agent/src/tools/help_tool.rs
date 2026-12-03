@@ -23,6 +23,9 @@ pub struct HelpToolInput {
     /// terminal, mutation, and nested workflow calls are rejected.
     #[serde(default)]
     pub calls: Option<Vec<HelpToolCall>>,
+    /// Invoke an enabled tool by name with its JSON input in discoverable-tools mode.
+    #[serde(default)]
+    pub invoke: Option<HelpToolCall>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -66,7 +69,7 @@ fn domain(name: &str) -> &'static str {
         | "find_references" | "get_code_actions" | "go_to_definition" | "rename_symbol"
         | "apply_code_action" => "inspect_and_navigate",
         "edit_file" | "write_file" | "create_directory" | "delete_path" | "move_path"
-        | "copy_path" => "change_files",
+        | "copy_path" | "cross_root" => "change_files",
         "terminal" | "sandboxed_terminal" | "search_web" | "fetch" => "execute_and_fetch",
         "ask_user" | "manage_goal" | "project_checkpoint" | "inspect_tool_result" => {
             "coordinate_and_verify"
@@ -409,6 +412,7 @@ mod tests {
         let task = thread.update(cx, |_thread, cx| {
             help.run(
                 ToolInput::resolved(HelpToolInput {
+                    invoke: None,
                     query: None,
                     calls: None,
                 }),
@@ -421,6 +425,52 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn discoverable_tools_are_hidden_but_callable_through_help(cx: &mut TestAppContext) {
+        use agent_settings::AgentSettings;
+        use settings::Settings as _;
+
+        let (thread, _) = setup_batch_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            assert!(thread.enabled_tools(cx).contains_key(ReadFileTool::NAME));
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.discoverable_tools = true;
+            AgentSettings::override_global(settings, cx);
+            assert!(thread.enabled_tools(cx).contains_key(HelpTool::NAME));
+            assert!(!thread.enabled_tools(cx).contains_key(ReadFileTool::NAME));
+        });
+        let help = Arc::new(HelpTool::new(thread.downgrade()));
+        let run = |input, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                help.clone()
+                    .run(ToolInput::ready(input), ToolCallEventStream::test().0, cx)
+            })
+        };
+        let schema = run(json!({"query": "read_file"}), cx)
+            .await
+            .expect("read_file schema");
+        assert!(schema.text.contains("start_line"));
+        let call = json!({"invoke": {"tool": "read_file", "input": {"path": "root/present.txt"}}});
+        assert!(
+            run(call.clone(), cx)
+                .await
+                .expect("read_file result")
+                .text
+                .contains("batch content")
+        );
+        thread.update(cx, |thread, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings
+                .profiles
+                .get_mut(thread.profile())
+                .expect("active profile")
+                .tools
+                .insert(ReadFileTool::NAME.into(), false);
+            AgentSettings::override_global(settings, cx);
+        });
+        assert!(run(call, cx).await.is_err());
+    }
+
+    #[gpui::test]
     async fn exact_help_uses_enabled_instance_and_batch_respects_profile(cx: &mut TestAppContext) {
         let (thread, _) = setup_batch_thread(cx).await;
         let help = Arc::new(HelpTool::new(thread.downgrade()));
@@ -428,6 +478,7 @@ mod tests {
             .update(|cx| {
                 help.clone().run(
                     ToolInput::resolved(HelpToolInput {
+                        invoke: None,
                         query: Some("read_file".into()),
                         calls: None,
                     }),
@@ -448,6 +499,7 @@ mod tests {
             .update(|cx| {
                 help.run(
                     ToolInput::resolved(HelpToolInput {
+                        invoke: None,
                         query: None,
                         calls: Some(vec![HelpToolCall {
                             tool: "read_file".into(),
@@ -486,6 +538,7 @@ mod tests {
         let task = cx.update(|cx| {
             help.run(
                 ToolInput::resolved(HelpToolInput {
+                    invoke: None,
                     query: None,
                     calls: Some(calls),
                 }),
@@ -511,14 +564,17 @@ mod tests {
         let help = Arc::new(HelpTool::new(thread.downgrade()));
         for input in [
             HelpToolInput {
+                invoke: None,
                 query: None,
                 calls: Some(Vec::new()),
             },
             HelpToolInput {
+                invoke: None,
                 query: Some("read_file".into()),
                 calls: Some(vec![]),
             },
             HelpToolInput {
+                invoke: None,
                 query: None,
                 calls: Some(
                     (0..=MAX_BATCH_CALLS)
@@ -530,6 +586,7 @@ mod tests {
                 ),
             },
             HelpToolInput {
+                invoke: None,
                 query: None,
                 calls: Some(vec![HelpToolCall {
                     tool: "edit_file".into(),
@@ -537,6 +594,7 @@ mod tests {
                 }]),
             },
             HelpToolInput {
+                invoke: None,
                 query: None,
                 calls: Some(vec![HelpToolCall {
                     tool: "terminal".into(),
@@ -583,6 +641,7 @@ mod tests {
         let task = cx.update(|cx| {
             help.run(
                 ToolInput::resolved(HelpToolInput {
+                    invoke: None,
                     query: None,
                     calls: Some(calls),
                 }),
@@ -635,6 +694,32 @@ impl AgentTool for HelpTool {
         let thread = self.thread.clone();
         cx.spawn(async move |_cx| match input.recv().await {
             Ok(input) => {
+                if input.invoke.is_some() && (input.query.is_some() || input.calls.is_some()) {
+                    return Err(help_rejection(
+                        "Invalid help input: invoke, query, and calls are mutually exclusive.",
+                    ));
+                }
+                if let Some(call) = input.invoke {
+                    let tool = match self
+                        .thread
+                        .read_with(_cx, |thread, cx| thread.discoverable_tool(&call.tool, cx))
+                    {
+                        Ok(Ok(tool)) => tool,
+                        Ok(Err(error)) | Err(error) => {
+                            return Err(help_rejection(error));
+                        }
+                    };
+                    let task =
+                        _cx.update(|cx| tool.run(ToolInput::ready(call.input), event_stream, cx));
+                    return task
+                        .await
+                        .map(|output| HelpToolOutput {
+                            text: model_output_text(&output),
+                        })
+                        .map_err(|output| HelpToolOutput {
+                            text: model_output_text(&output),
+                        });
+                }
                 // Tools run while the owning Thread is leased by `update_entity`,
                 // so every thread read must happen here, after execution returns
                 // to the async context, never synchronously inside `run`.
@@ -642,7 +727,7 @@ impl AgentTool for HelpTool {
                     .thread
                     .read_with(_cx, |thread, cx| {
                         thread
-                            .enabled_tools(cx)
+                            .profile_enabled_tools(cx)
                             .keys()
                             .map(|name| name.to_string())
                             .collect::<Vec<_>>()
@@ -658,24 +743,23 @@ impl AgentTool for HelpTool {
                 }
                 let query = input.query.as_deref();
                 if let Some(query) = query {
-                    if let Some((name, description, schema)) = self
-                        .thread
-                        .read_with(_cx, |thread, cx| {
-                            thread
-                                .enabled_tools(cx)
-                                .into_iter()
-                                .find_map(|(name, tool)| {
-                                    (name.eq_ignore_ascii_case(query)).then(|| {
-                                        (
-                                            name.to_string(),
-                                            tool.description().to_string(),
-                                            tool.input_schema(),
-                                        )
-                                    })
-                                })
-                        })
-                        .ok()
-                        .flatten()
+                    if let Some((name, description, schema)) =
+                        self.thread
+                            .read_with(_cx, |thread, cx| {
+                                thread.profile_enabled_tools(cx).into_iter().find_map(
+                                    |(name, tool)| {
+                                        (name.eq_ignore_ascii_case(query)).then(|| {
+                                            (
+                                                name.to_string(),
+                                                tool.description().to_string(),
+                                                tool.input_schema(),
+                                            )
+                                        })
+                                    },
+                                )
+                            })
+                            .ok()
+                            .flatten()
                     {
                         return Ok(HelpToolOutput {
                             text: format!(
@@ -694,7 +778,7 @@ impl AgentTool for HelpTool {
                         .thread
                         .read_with(_cx, |thread, cx| {
                             thread
-                                .enabled_tools(cx)
+                                .profile_enabled_tools(cx)
                                 .remove("terminal")
                                 .map(|tool| tool.input_schema())
                         })

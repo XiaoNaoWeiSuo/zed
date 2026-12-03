@@ -172,6 +172,15 @@ fn find_in_char_iter(chars: impl Iterator<Item = char>, needle: &str) -> Option<
     None
 }
 
+fn validate_line_number(line: u32, file_path: &str) -> Result<(), String> {
+    if line == 0 {
+        return Err(format!(
+            "Line number must be at least 1 for '{file_path}'. Use the 1-based line number reported by read_file or grep."
+        ));
+    }
+    Ok(())
+}
+
 impl SymbolLocator {
     /// Resolves this locator into a concrete buffer and position.
     ///
@@ -190,6 +199,8 @@ impl SymbolLocator {
             line,
             symbol_name,
         } = self;
+
+        validate_line_number(*line, file_path)?;
 
         let open_buffer_task = project.update(cx, |project, cx| {
             let Some(project_path) = project.find_project_path(file_path, cx) else {
@@ -269,6 +280,13 @@ impl SymbolLocator {
 mod tests {
     use super::*;
     use gpui::proptest::prelude::*;
+
+    #[test]
+    fn rejects_zero_based_line_numbers() {
+        let error = validate_line_number(0, "src/main.rs").expect_err("line zero must be rejected");
+        assert!(error.contains("at least 1"), "unexpected error: {error}");
+        assert!(error.contains("src/main.rs"), "unexpected error: {error}");
+    }
 
     #[gpui::property_test]
     fn find_in_char_iter_test(

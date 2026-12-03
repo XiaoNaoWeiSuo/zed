@@ -60,7 +60,7 @@ fn terminal_input_recovery() -> Vec<ToolRecovery> {
 ///
 /// Do not pipe output to `head`, `tail`, or similar output-filtering commands just to reduce what you receive. Instead, use `head_lines` and/or `tail_lines`; this keeps the terminal output visible to the user in real time while limiting only the final output sent back to you. When both are specified, the first `head_lines` lines are returned, then a blank line, then the last `tail_lines` lines. Avoid requesting too many lines, or the response may waste tokens or exceed the context window.
 ///
-/// Servers, watchers, and interactive commands are permitted only with explicit background mode: `session: {"action": "start"}`. Use the returned terminal ID with session status, output, stdin, stop, or clear. Background sessions survive tool-call completion and ordinary turn cancellation; stop requests termination, while clear stops and forgets them. Clear sessions when they are no longer needed.
+/// Servers, watchers, and interactive commands are permitted only with explicit background mode: `session: {"action": "start_background"}`. Use the returned terminal ID with session status, output, stdin, stop, or clear. Background sessions survive tool-call completion and ordinary turn cancellation; stop requests termination, while clear stops and forgets them. Clear sessions when they are no longer needed.
 ///
 /// For potentially long-running commands, prefer specifying `timeout_ms` to bound runtime and prevent indefinite hangs.
 ///
@@ -108,7 +108,7 @@ pub struct TerminalToolInput {
 ///
 /// Do not pipe output to `head`, `tail`, or similar output-filtering commands just to reduce what you receive. Instead, use `head_lines` and/or `tail_lines`; this keeps the terminal output visible to the user in real time while limiting only the final output sent back to you. When both are specified, the first `head_lines` lines are returned, then a blank line, then the last `tail_lines` lines. Avoid requesting too many lines, or the response may waste tokens or exceed the context window.
 ///
-/// Servers, watchers, and interactive commands are permitted only with explicit background mode: `session: {"action": "start"}`. Use the returned terminal ID with session status, output, stdin, stop, or clear. Background sessions survive tool-call completion and ordinary turn cancellation; stop requests termination, while clear stops and forgets them. Clear sessions when they are no longer needed.
+/// Servers, watchers, and interactive commands are permitted only with explicit background mode: `session: {"action": "start_background"}`. Use the returned terminal ID with session status, output, stdin, stop, or clear. Background sessions survive tool-call completion and ordinary turn cancellation; stop requests termination, while clear stops and forgets them. Clear sessions when they are no longer needed.
 ///
 /// For potentially long-running commands, prefer specifying `timeout_ms` to bound runtime and prevent indefinite hangs.
 ///
@@ -307,6 +307,8 @@ const MAX_TERMINAL_SESSIONS: usize = 32;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TerminalSessionRequest {
+    /// Start a one-off command in a background terminal. For a reusable shell use shell_open.
+    #[serde(rename = "start_background", alias = "start")]
     Start,
     /// Open a local, unsandboxed persistent Bash session. Set the initial directory with cd.
     ShellOpen,
@@ -330,6 +332,12 @@ pub enum TerminalSessionRequest {
     },
     Output {
         terminal_id: String,
+    },
+    /// Read a page from the retained output of a finished background command. Start at byte_offset 0 and use next_byte_offset to continue.
+    OutputPage {
+        terminal_id: String,
+        #[serde(default)]
+        byte_offset: usize,
     },
     /// Writes exact bytes (including any desired newline) to the existing PTY.
     Stdin {
@@ -445,6 +453,31 @@ fn bound_session_output(mut output: ProcessOutput) -> ProcessOutput {
         output.truncated = true;
     }
     output
+}
+
+fn terminal_output_page(
+    snapshot: &TerminalSessionSnapshot,
+    byte_offset: usize,
+) -> Result<String, String> {
+    const PAGE_BYTES: usize = 4096;
+    let retained = &snapshot.output;
+    if !retained.is_char_boundary(byte_offset) {
+        return Err(
+            "byte_offset must be 0 or a next_byte_offset returned for this terminal".into(),
+        );
+    }
+    let end =
+        retained.floor_char_boundary(byte_offset.saturating_add(PAGE_BYTES).min(retained.len()));
+    serde_json::to_string(&serde_json::json!({
+        "terminal_id": snapshot.terminal_id,
+        "state": snapshot.state,
+        "output": &retained[byte_offset..end],
+        "byte_offset": byte_offset,
+        "next_byte_offset": (end < retained.len()).then_some(end),
+        "retained_bytes": retained.len(),
+        "earlier_output_discarded": snapshot.truncated,
+    }))
+    .map_err(|error| error.to_string())
 }
 
 fn terminal_tracked_state(state: &TerminalSessionState, stop_requested: bool) -> serde_json::Value {
@@ -938,14 +971,7 @@ impl TerminalSessions {
                     .borrow()
                     .get(terminal_id)
                     .cloned()
-                    .ok_or_else(|| {
-                        terminal_error(
-                            ToolErrorCategory::NotFound,
-                            format!("Unknown persistent shell: {terminal_id}"),
-                            vec![],
-                            ToolSideEffect::None,
-                        )
-                    })?;
+                    .ok_or_else(|| self.unknown_shell(terminal_id))?;
                 confirm_shell_action(
                     format!("Run command in persistent shell {terminal_id}"),
                     format!("Unsandboxed persistent shell command:\n{command}"),
@@ -1044,14 +1070,7 @@ impl TerminalSessions {
                     .borrow()
                     .get(terminal_id)
                     .cloned()
-                    .ok_or_else(|| {
-                        terminal_error(
-                            ToolErrorCategory::NotFound,
-                            format!("Unknown persistent shell: {terminal_id}"),
-                            vec![],
-                            ToolSideEffect::None,
-                        )
-                    })?;
+                    .ok_or_else(|| self.unknown_shell(terminal_id))?;
                 let snapshot = shell.snapshot();
                 let result = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
                 self.mark_shell_state_returned(terminal_id, &shell, &snapshot);
@@ -1063,14 +1082,7 @@ impl TerminalSessions {
                     .entries
                     .borrow_mut()
                     .remove(terminal_id)
-                    .ok_or_else(|| {
-                        terminal_error(
-                            ToolErrorCategory::NotFound,
-                            format!("Unknown persistent shell: {terminal_id}"),
-                            vec![],
-                            ToolSideEffect::None,
-                        )
-                    })?;
+                    .ok_or_else(|| self.unknown_shell(terminal_id))?;
                 self.shells.returned_states.borrow_mut().remove(terminal_id);
                 let (sender, receiver) = futures::channel::oneshot::channel();
                 cx.background_executor()
@@ -1091,6 +1103,29 @@ impl TerminalSessions {
             }
             _ => Err("Expected a persistent shell action".into()),
         }
+    }
+
+    fn unknown_shell(&self, terminal_id: &str) -> String {
+        if self.entries.borrow().contains_key(terminal_id) {
+            return terminal_error(
+                ToolErrorCategory::WrongResourceType,
+                format!(
+                    "{terminal_id} is a background terminal. Use shell_open to start a persistent shell."
+                ),
+                vec![ToolRecovery {
+                    tool: TerminalTool::NAME.into(),
+                    arguments: serde_json::json!({"session": {"action": "status", "terminal_id": terminal_id}}),
+                    reason: "Inspect the background terminal".into(),
+                }],
+                ToolSideEffect::None,
+            );
+        }
+        terminal_error(
+            ToolErrorCategory::NotFound,
+            format!("Unknown persistent shell: {terminal_id}. Open one with shell_open."),
+            vec![],
+            ToolSideEffect::None,
+        )
     }
 
     fn snapshot(
@@ -1162,11 +1197,26 @@ impl TerminalSessions {
             }
             TerminalSessionRequest::Status { terminal_id }
             | TerminalSessionRequest::Output { terminal_id }
+            | TerminalSessionRequest::OutputPage { terminal_id, .. }
             | TerminalSessionRequest::Stdin { terminal_id, .. }
             | TerminalSessionRequest::Stop { terminal_id }
             | TerminalSessionRequest::Clear { terminal_id } => terminal_id,
         };
         if !self.entries.borrow().contains_key(identifier) {
+            if self.shells.entries.borrow().contains_key(identifier) {
+                return Err(terminal_error(
+                    ToolErrorCategory::WrongResourceType,
+                    format!(
+                        "{identifier} is a persistent shell. Use shell_status to inspect it or shell_close to close it."
+                    ),
+                    vec![ToolRecovery {
+                        tool: TerminalTool::NAME.into(),
+                        arguments: serde_json::json!({"session": {"action": "shell_status", "terminal_id": identifier}}),
+                        reason: "Inspect the persistent shell".into(),
+                    }],
+                    ToolSideEffect::None,
+                ));
+            }
             return Err(format!("Unknown terminal session: {identifier}"));
         }
         if let TerminalSessionRequest::Stdin { text, .. } = request {
@@ -1220,6 +1270,15 @@ impl TerminalSessions {
                 cx,
             )
             .map_err(|error| error.to_string())?;
+        if let TerminalSessionRequest::OutputPage { byte_offset, .. } = request {
+            if matches!(snapshot.state, TerminalSessionState::Running) {
+                return Err("Output pages are available when the command finishes. Use session output to inspect a running command.".into());
+            }
+            if input.selection.is_enabled() {
+                return Err("Use byte_offset without head_lines or tail_lines when requesting an output page.".into());
+            }
+            return terminal_output_page(&snapshot, *byte_offset);
+        }
         if matches!(request, TerminalSessionRequest::Status { .. }) {
             snapshot.output.clear();
         } else {
@@ -1515,9 +1574,25 @@ async fn run_terminal_tool(
         ));
     }
     if input.cd.trim().is_empty() {
+        let roots = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .filter_map(|worktree| worktree.read(cx).root_dir())
+                .take(5)
+                .map(|root| format!("`{}`", root.display()))
+                .collect::<Vec<_>>()
+        });
+        let mut message =
+            "cd is required: pass a project root directory or a subdirectory of one.".to_string();
+        if !roots.is_empty() {
+            message.push_str(&format!(
+                " Open project directories include {}.",
+                roots.join(", ")
+            ));
+        }
         return Err(terminal_error(
             ToolErrorCategory::InvalidInput,
-            "cd is required: pass a project root directory or a subdirectory of one. The working directory is never inferred.",
+            message,
             terminal_input_recovery(),
             ToolSideEffect::None,
         ));
@@ -2487,8 +2562,20 @@ fn process_content(
     user_stopped: bool,
     selection: TerminalOutputSelection,
 ) -> String {
-    let content = output.output.trim();
-    let content = select_terminal_output_lines(content, selection);
+    let captured_bytes = output.output.len();
+    let captured = output.output.trim();
+    let total_lines = captured.lines().count();
+    let omitted_lines = if selection.is_enabled() {
+        total_lines.saturating_sub(
+            selection
+                .head_lines
+                .unwrap_or_default()
+                .saturating_add(selection.tail_lines.unwrap_or_default()),
+        )
+    } else {
+        0
+    };
+    let content = select_terminal_output_lines(captured, selection);
     let is_empty = content.is_empty();
 
     // On Windows, recognize the kernel-style diagnostics WSL prints when a
@@ -2503,8 +2590,7 @@ fn process_content(
     let content = format!("```\n{content}\n```");
     let content = if output.truncated {
         format!(
-            "Command output too long. The first {} bytes:\n\n{content}",
-            content.len(),
+            "Capture limit reached. Captured {captured_bytes} bytes before truncation.\n\n{content}"
         )
     } else {
         content
@@ -2583,7 +2669,22 @@ fn process_content(
             }
         }
     };
-    content
+    let mut notes = Vec::new();
+    if output.truncated && is_empty {
+        notes.push(format!(
+            "Capture limit reached. Captured {captured_bytes} bytes before truncation."
+        ));
+    }
+    if omitted_lines > 0 {
+        notes.push(format!(
+            "Output selection omitted {omitted_lines} captured lines."
+        ));
+    }
+    if notes.is_empty() {
+        content
+    } else {
+        format!("{content}\n\n{}", notes.join(" "))
+    }
 }
 
 fn working_dir(cd: &str, project: &Entity<Project>, cx: &mut App) -> Result<Option<PathBuf>> {
@@ -3246,6 +3347,17 @@ mod tests {
             input.session,
             Some(super::TerminalSessionRequest::Output { .. })
         ));
+        for action in ["start_background", "start"] {
+            let request = serde_json::from_value::<TerminalSessionRequest>(
+                serde_json::json!({"action": action}),
+            )
+            .expect("background start action");
+            assert!(matches!(request, TerminalSessionRequest::Start));
+            assert_eq!(
+                serde_json::to_value(request).expect("serialize action"),
+                serde_json::json!({"action": "start_background"})
+            );
+        }
         assert!(
             serde_json::from_value::<super::TerminalSessionRequest>(serde_json::json!({
                 "action": "stop", "terminal_id": "session-1", "text": "unexpected"
@@ -3272,6 +3384,43 @@ mod tests {
             .is_ok()
         );
         assert!(text.len() <= COMMAND_OUTPUT_LIMIT as usize);
+    }
+
+    #[test]
+    fn test_terminal_output_pages_preserve_the_retained_utf8() {
+        let output = format!("{}é end\n", "a".repeat(4095));
+        let snapshot = TerminalSessionSnapshot {
+            terminal_id: "test".into(),
+            command: "printf output".into(),
+            state: TerminalSessionState::Exited {
+                status: acp_v2::TerminalExitStatus::new().exit_code(0),
+                timed_out: false,
+            },
+            stop_requested: false,
+            user_stopped: false,
+            output: output.clone(),
+            truncated: true,
+            sandbox_note: None,
+        };
+        let first: serde_json::Value =
+            serde_json::from_str(&terminal_output_page(&snapshot, 0).expect("first page"))
+                .expect("page JSON");
+        let offset = first["next_byte_offset"].as_u64().expect("continuation") as usize;
+        assert_eq!(offset, 4095);
+        assert_eq!(first["earlier_output_discarded"], true);
+        assert!(terminal_output_page(&snapshot, offset + 1).is_err());
+        let last: serde_json::Value =
+            serde_json::from_str(&terminal_output_page(&snapshot, offset).expect("last page"))
+                .expect("page JSON");
+        assert!(last["next_byte_offset"].is_null());
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["output"].as_str().expect("first output"),
+                last["output"].as_str().expect("last output")
+            ),
+            output
+        );
     }
 
     #[test]
@@ -3445,6 +3594,17 @@ mod tests {
         let metadata = cx.update(|_cx| tool.session_metadata());
         assert_eq!(metadata.len(), 1);
         assert!(matches!(metadata[0].state, TerminalSessionState::Running));
+        let error: crate::ToolError =
+            serde_json::from_str(&tool.sessions.unknown_shell(&metadata[0].terminal_id))
+                .expect("structured session type mismatch");
+        assert_eq!(error.category, ToolErrorCategory::WrongResourceType);
+        assert_eq!(
+            error
+                .recover_with
+                .first()
+                .map(|step| step.arguments["session"]["action"].clone()),
+            Some(serde_json::json!("status"))
+        );
         assert_eq!(
             tool.model_session_states(),
             vec![serde_json::json!({
@@ -3532,6 +3692,22 @@ mod tests {
                 "output_returned_by_tool": "unknown",
             })]
         );
+        let page = tool
+            .sessions
+            .manage(
+                &TerminalSessionRequest::OutputPage {
+                    terminal_id: metadata[0].terminal_id.clone(),
+                    byte_offset: 0,
+                },
+                &input,
+                &event_stream,
+                &mut cx.to_async(),
+            )
+            .await
+            .expect("read retained output without rerunning");
+        let page: serde_json::Value = serde_json::from_str(&page).expect("page JSON");
+        assert_eq!(page["state"]["state"], "exited");
+        assert!(page["next_byte_offset"].is_null());
         cloned_tool.clear_sessions(&cx.to_async()).expect("clear");
         assert!(tool.model_session_states().is_empty());
         assert!(
@@ -3957,7 +4133,10 @@ mod tests {
             },
         );
 
-        assert_eq!(result, "```\none\n\nfour\n```");
+        assert_eq!(
+            result,
+            "```\none\n\nfour\n```\n\nOutput selection omitted 2 captured lines."
+        );
     }
 
     #[test]
@@ -4026,7 +4205,7 @@ mod tests {
     }
 
     #[test]
-    fn test_process_content_selected_output_has_no_explanatory_note() {
+    fn test_process_content_selected_output_reports_omitted_lines() {
         let output = ProcessOutput::new("one\ntwo\nthree".to_string(), false)
             .exit_status(acp_v2::TerminalExitStatus::new().exit_code(0));
 
@@ -4041,9 +4220,7 @@ mod tests {
             },
         );
 
-        assert!(!result.contains("Showing"));
-        assert!(!result.contains("first"));
-        assert!(!result.contains("last"));
+        assert!(result.contains("Output selection omitted 1 captured lines."));
     }
 
     #[test]
@@ -4591,7 +4768,10 @@ mod tests {
         );
 
         let result = task.await.expect("terminal command should succeed");
-        assert_eq!(result, "```\none\n\nfive\n```");
+        assert_eq!(
+            result,
+            "```\none\n\nfive\n```\n\nOutput selection omitted 3 captured lines."
+        );
         assert_eq!(environment.terminal_output_limits(), vec![None]);
     }
 

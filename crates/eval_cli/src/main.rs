@@ -85,6 +85,10 @@ struct Args {
     #[arg(long, default_value = "anthropic/claude-sonnet-4-6-latest")]
     model: String,
 
+    /// Select the native thread's Harness Chip by ID before submitting the task.
+    #[arg(long, conflicts_with = "isolated")]
+    harness_chip: Option<String>,
+
     /// Maximum wall-clock time in seconds for the agent run.
     #[arg(long)]
     timeout: Option<u64>,
@@ -262,6 +266,7 @@ fn main() {
         let model_name = args.model.clone();
         let timeout = args.timeout;
         let subagent = args.subagent;
+        let harness_chip = args.harness_chip.clone();
         let isolated = args.isolated;
         let thinking_override = args.thinking;
         let reasoning_effort = args.reasoning_effort.clone();
@@ -335,6 +340,7 @@ fn main() {
                 openai_compatible_providers_json.as_deref(),
                 anthropic_available_models_json.as_deref(),
                 isolated,
+                harness_chip.as_deref(),
                 cx,
             )
             .await;
@@ -752,6 +758,7 @@ async fn run_agent(
     openai_compatible_providers_json: Option<&str>,
     anthropic_available_models_json: Option<&str>,
     isolated: bool,
+    harness_chip: Option<&str>,
     cx: &mut AsyncApp,
 ) -> (Result<AgentOutcome>, RunStats) {
     let selected = match SelectedModel::from_str(model_name).map_err(|e| anyhow::anyhow!("{e}")) {
@@ -870,7 +877,7 @@ async fn run_agent(
                     }},
                     "autosave": "off",
                     "format_on_save": "off"
-                }}"
+                }}
                 "#
             );
             store.set_user_settings(&settings, cx).result()
@@ -966,6 +973,25 @@ async fn run_agent(
     };
 
     let parent_thread = acp_thread;
+    if let Some(chip) = harness_chip {
+        let selection = cx.update(|cx| -> Result<()> {
+            anyhow::ensure!(
+                agent::HarnessChip::available(cx)
+                    .iter()
+                    .any(|entry| entry.id == chip),
+                "Unknown or disabled Harness Chip: {chip}"
+            );
+            let session_id = parent_thread.read(cx).session_id().clone();
+            let thread = connection
+                .thread(&session_id, cx)
+                .context("native evaluation thread unavailable")?;
+            thread.update(cx, |thread, cx| thread.set_harness_chip(chip, cx));
+            Ok(())
+        });
+        if let Err(error) = selection {
+            return (Err(error), RunStats::default());
+        }
+    }
     let subagent_handle = if subagent {
         match cx.update(|cx| connection.create_eval_subagent(&parent_thread, cx)) {
             Ok(handle) => Some(handle),

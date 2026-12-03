@@ -5,7 +5,7 @@ use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Result, anyhow};
 use futures::FutureExt as _;
-use gpui::{App, AppContext, Entity, SharedString, Task};
+use gpui::{App, AppContext, AsyncApp, Entity, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use project::Project;
 use schemars::JsonSchema;
@@ -16,11 +16,13 @@ use util::paths::PathMatcher;
 
 /// Find file paths that match a given pattern.
 ///
-/// - Supports glob patterns like "**/*.js" or "src/**/*.ts"
-/// - Returns matching file paths sorted alphabetically
+/// - Matches the full project path, including its worktree root directory.
+/// - Uses the project's glob matcher. `*` and `**` follow globset semantics, while an exact path or path component can also match by prefix or suffix.
+/// - For example, use `root/src/*.rs` for files under a root named `root`; `src/*.rs` does not match `root/src/main.rs`.
+/// - Returns matching file paths sorted alphabetically.
 /// - Prefer the `grep` tool to this tool when searching for symbols unless you have specific information about paths.
-/// - Use this tool when you need to find files by name patterns
-/// - Results are paginated with 50 matches per page. Use the optional 'offset' parameter to request subsequent pages.
+/// - Use this tool when you need to find files by name patterns.
+/// - Results are paginated with 50 matches per page. Use the optional `offset` parameter to request subsequent pages.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FindPathToolInput {
     /// The glob to match against every path in the project.
@@ -147,6 +149,13 @@ impl AgentTool for FindPathTool {
                 FindPathToolOutput::error(ToolErrorCategory::InvalidInput, error)
             })?;
 
+            wait_for_search_index(&project, &event_stream, cx)
+                .await
+                .map_err(|error| FindPathToolOutput::Error {
+                    error: error.message.clone(),
+                    structured_error: Some(error),
+                })?;
+
             let search_paths_task = cx.update(|cx| search_paths(&input.glob, project, cx));
 
             let matches = futures::select! {
@@ -161,7 +170,7 @@ impl AgentTool for FindPathTool {
                 }
             };
             let paginated_matches: &[PathBuf] = &matches[cmp::min(input.offset, matches.len())
-                ..cmp::min(input.offset + RESULTS_PER_PAGE, matches.len())];
+                ..cmp::min(input.offset.saturating_add(RESULTS_PER_PAGE), matches.len())];
 
             event_stream.update_fields(|update| {
                 update
@@ -199,6 +208,24 @@ impl AgentTool for FindPathTool {
     }
 }
 
+pub(super) async fn wait_for_search_index(
+    project: &Entity<Project>,
+    event_stream: &ToolCallEventStream,
+    cx: &mut AsyncApp,
+) -> Result<(), ToolError> {
+    let initial_scan = cx.update(|cx| project.read(cx).wait_for_initial_scan(cx));
+    let timeout = cx
+        .background_executor()
+        .timer(std::time::Duration::from_secs(5));
+    let mut error = futures::select_biased! {
+        _ = event_stream.cancelled_by_user().fuse() => ToolError::new(ToolErrorCategory::Cancelled, "Search cancelled by user", false),
+        _ = initial_scan.fuse() => return Ok(()),
+        _ = timeout.fuse() => ToolError::new(ToolErrorCategory::Unavailable, "The initial project scan is still running. Retry the search after scanning completes.", true),
+    };
+    error.side_effect = Some(ToolSideEffect::None);
+    Err(error)
+}
+
 fn search_paths(glob: &str, project: Entity<Project>, cx: &mut App) -> Task<Result<Vec<PathBuf>>> {
     let path_style = project.read(cx).path_style(cx);
     let path_matcher = match PathMatcher::new(
@@ -226,6 +253,7 @@ fn search_paths(glob: &str, project: Entity<Project>, cx: &mut App) -> Task<Resu
                 }
             }
         }
+        results.sort_unstable();
 
         Ok(results)
     })
@@ -283,6 +311,24 @@ mod test {
                 PathBuf::from(path!("/root/apple/banana/carrot")),
                 PathBuf::from(path!("/root/apple/bandana/carbonara"))
             ]
+        );
+
+        let matches = cx
+            .update(|cx| search_paths("src/*.rs", project.clone(), cx))
+            .await
+            .unwrap();
+        assert!(
+            matches.is_empty(),
+            "patterns without the worktree root must not match full project paths"
+        );
+
+        let matches = cx
+            .update(|cx| search_paths("**/banana/carrot", project, cx))
+            .await
+            .unwrap();
+        assert_eq!(
+            matches,
+            &[PathBuf::from(path!("/root/apple/banana/carrot"))]
         );
     }
 

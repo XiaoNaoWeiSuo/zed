@@ -45,7 +45,7 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - A resumed session keeps its existing model, so `model` cannot be combined with `session_id`.
 ///
 /// ### Output
-/// - By default, wait for the final message. Set background=true to return a running task.
+/// - For `action: "start"` (the default), omit `wait`. Start waits for the final message by default. Set `background: true` to return a session ID immediately.
 /// - Use action=status/result/cancel with session_id to control retained tasks.
 /// - result with wait=true joins existing work without sending a duplicate prompt.
 /// - Resume with a new message only after the prior turn finishes or cancellation settles.
@@ -74,7 +74,7 @@ pub struct SpawnAgentToolInput {
     /// Start/resume (default), inspect status, retrieve a result, or cancel a running turn.
     #[serde(default, skip_serializing_if = "SpawnAgentAction::is_default")]
     pub action: SpawnAgentAction,
-    /// Wait for completion when retrieving a result. Never sends another prompt.
+    /// Only valid with `action: "result"`. Join an existing task without sending another prompt. For start, omit this field and use `background` to choose whether to return immediately.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait: bool,
 }
@@ -420,7 +420,7 @@ impl AgentTool for SpawnAgentTool {
             if input.wait {
                 return Err(error(
                     input.session_id,
-                    "wait is only supported for the result action, not start".into(),
+                    "No work was started. Retry start without wait to wait by default, or pass background=true without wait to return immediately. For existing work, use action=result, session_id, and wait=true.".into(),
                 ));
             }
             let SpawnAgentToolInput {
@@ -829,6 +829,32 @@ mod tests {
                 && task.snapshot.output.as_ref() == Some(&payload)
                 && task.snapshot.error.as_ref() == Some(&payload)
         }));
+    }
+
+    #[gpui::test]
+    async fn start_wait_guidance_precedes_any_delegation(cx: &mut gpui::TestAppContext) {
+        let sends = Rc::new(std::cell::Cell::new(0));
+        let environment = Rc::new(TestEnvironment(Rc::new(TestHandle {
+            cancellations: Rc::default(),
+            sends: sends.clone(),
+            response: Task::ready("done".into()).shared(),
+        })));
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tool = Arc::new(SpawnAgentTool::new(environment));
+        let result = call(&tool, json!({"message":"work", "wait":true}), cx).await;
+        let Err(SpawnAgentToolOutput::Error { error, .. }) = result else {
+            panic!("expected start guidance");
+        };
+        assert!(error.contains("Retry start without wait"));
+        assert!(error.contains("background=true"));
+        assert!(error.contains("action=result"));
+        assert_eq!(sends.get(), 0);
+        assert!(tool.model_task_states().is_empty());
+        assert!(matches!(
+            call(&tool, json!({"message":"work"}), cx).await,
+            Ok(SpawnAgentToolOutput::Success { output, .. }) if output == "done"
+        ));
+        assert_eq!(sends.get(), 1);
     }
 
     #[gpui::test(iterations = 10)]
