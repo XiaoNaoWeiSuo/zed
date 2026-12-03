@@ -289,18 +289,18 @@ impl DbThread {
     }
 
     pub fn from_json(json: &[u8]) -> Result<Self> {
-        let saved_thread_json = serde_json::from_slice::<serde_json::Value>(json)?;
-        match saved_thread_json.get("version") {
-            Some(serde_json::Value::String(version)) => match version.as_str() {
-                Self::VERSION => Ok(serde_json::from_value(saved_thread_json)?),
-                _ => Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(
-                    json,
-                )?),
-            },
-            _ => {
-                Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(json)?)
-            }
+        #[derive(Deserialize)]
+        struct VersionProbe<'a> {
+            #[serde(borrow)]
+            version: Option<&'a str>,
         }
+
+        let version = serde_json::from_slice::<VersionProbe<'_>>(json)?.version;
+        if version == Some(Self::VERSION) {
+            return Ok(serde_json::from_slice(json)?);
+        }
+
+        Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(json)?)
     }
 
     fn upgrade_from_agent_1(thread: crate::legacy_thread::SerializedThread) -> Result<Self> {
