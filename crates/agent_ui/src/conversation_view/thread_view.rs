@@ -26,7 +26,7 @@ use crate::completion_provider::{AvailableSkill, pluralize};
 use crate::message_editor::SharedSessionCapabilities;
 use crate::ui::{
     SandboxGroup, SandboxRow, SandboxSection, SandboxStatusTooltip, TerminalSandboxWarning,
-    TerminalToolHeader,
+    TerminalToolHeader, render_terminal_command_icons,
 };
 use crate::unicode_confusables;
 
@@ -51,6 +51,7 @@ use ui::{
 use url::Url;
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
+use zed_actions::OpenSettingsAt;
 
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, ElicitationInputContext,
@@ -6445,6 +6446,7 @@ impl ThreadView {
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
+                                    .children(self.render_harness_chip_selector(window, cx))
                                     .children(self.render_permission_tier_selector(window, cx))
                                     .children(self.render_thread_only_indicator(cx))
                                     .children(self.profile_selector.clone())
@@ -7225,9 +7227,9 @@ impl ThreadView {
             && thread.read(cx).is_turn_complete();
         let can_resume = goal.status != agent::ThreadGoalStatus::Completed && can_manage;
         let resume_label = if goal.status == agent::ThreadGoalStatus::Active {
-            "Start"
+            "Start Goal"
         } else {
-            "Resume"
+            "Resume Goal"
         };
         let editing = self.goal_editing_id.as_deref() == Some(goal.id.as_str());
         let confirming_delete = self.goal_delete_id.as_deref() == Some(goal.id.as_str());
@@ -7333,6 +7335,14 @@ impl ThreadView {
         if let Some(outcome) = &goal.outcome {
             details.push_str(&format!("\n\n{outcome}"));
         }
+        let action_button = |id: &'static str, icon, label: &'static str| {
+            IconButton::new(id, icon)
+                .size(ButtonSize::Compact)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .aria_label(label)
+                .tooltip(Tooltip::text(label))
+        };
         Some(
             h_flex()
                 .id("goal-status")
@@ -7352,8 +7362,7 @@ impl ThreadView {
                 .when(editing, |row| {
                     row.child(div().flex_1().min_w_0().child(self.goal_editor.clone()))
                         .child(
-                            Button::new("save-goal", "Save")
-                                .label_size(LabelSize::Small)
+                            action_button("save-goal", IconName::Check, "Save Goal")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let objective =
                                         this.goal_editor.read(cx).text(cx).trim().to_string();
@@ -7372,8 +7381,7 @@ impl ThreadView {
                                 })),
                         )
                         .child(
-                            Button::new("cancel-edit-goal", "Cancel")
-                                .label_size(LabelSize::Small)
+                            action_button("cancel-edit-goal", IconName::Close, "Cancel Editing Goal")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.goal_editing_id = None;
                                     cx.notify();
@@ -7382,11 +7390,10 @@ impl ThreadView {
                 })
                 .tooltip(Tooltip::text(details))
                 .when(
-                    !editing && goal.status == agent::ThreadGoalStatus::Active,
+                    !editing && !confirming_delete && goal.status == agent::ThreadGoalStatus::Active,
                     |row| {
                         row.child(
-                            Button::new("pause-goal", "Pause")
-                                .label_size(LabelSize::Small)
+                            action_button("pause-goal", IconName::DebugPause, "Pause Goal")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let result = thread.update(cx, |thread, cx| {
                                         thread.set_goal_status(
@@ -7407,10 +7414,9 @@ impl ThreadView {
                         )
                     },
                 )
-                .when(!editing && can_resume, |row| {
+                .when(!editing && !confirming_delete && can_resume, |row| {
                     row.child(
-                        Button::new("resume-goal", resume_label)
-                            .label_size(LabelSize::Small)
+                        action_button("resume-goal", IconName::PlayFilled, resume_label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let result = resume_thread.update(cx, |thread, cx| {
                                     thread.set_goal_status(
@@ -7438,9 +7444,8 @@ impl ThreadView {
                 })
                 .when(can_manage && !editing && !confirming_delete, |row| {
                     row.child(
-                        Button::new("edit-goal", "Edit objective")
-                            .label_size(LabelSize::Small)
-                            .tooltip(Tooltip::text("Existing criteria and constraints are preserved; verification evidence is cleared."))
+                        action_button("edit-goal", IconName::Pencil, "Edit Goal Objective")
+                            .tooltip(Tooltip::text("Edit Goal Objective. Existing criteria and constraints are preserved. Verification evidence is cleared."))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.goal_editor.update(cx, |editor, cx| {
                                     editor.set_text(objective.clone(), window, cx);
@@ -7451,8 +7456,8 @@ impl ThreadView {
                             })),
                     )
                     .child(
-                        Button::new("delete-goal", "Delete")
-                            .label_size(LabelSize::Small)
+                        action_button("delete-goal", IconName::Trash, "Delete Goal")
+                            .hover_color(Color::Error)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.goal_delete_id = Some(goal.id.clone());
                                 cx.notify();
@@ -7460,9 +7465,10 @@ impl ThreadView {
                     )
                 })
                 .when(can_manage && !editing && confirming_delete, |row| {
-                    row.child(
-                        Button::new("confirm-delete-goal", "Confirm delete")
-                            .label_size(LabelSize::Small)
+                    row.child(Label::new("Delete goal?").size(LabelSize::Small))
+                    .child(
+                        action_button("confirm-delete-goal", IconName::Trash, "Confirm Goal Deletion")
+                            .icon_color(Color::Error)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let result = delete_thread.update(cx, |thread, cx| {
                                     anyhow::ensure!(
@@ -7481,8 +7487,7 @@ impl ThreadView {
                             })),
                     )
                     .child(
-                        Button::new("cancel-delete-goal", "Cancel")
-                            .label_size(LabelSize::Small)
+                        action_button("cancel-delete-goal", IconName::Close, "Cancel Goal Deletion")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.goal_delete_id = None;
                                 cx.notify();
@@ -9272,6 +9277,48 @@ impl ThreadView {
         Some(start..end)
     }
 
+    fn compact_action_is_active(entry: &AgentThreadEntry) -> bool {
+        matches!(entry, AgentThreadEntry::ToolCall(call)
+            if matches!(call.status(), ToolCallStatus::Pending | ToolCallStatus::InProgress))
+    }
+
+    fn compact_terminal_icons(entries: &[AgentThreadEntry], cx: &App) -> Option<AnyElement> {
+        let calls = entries.iter().rev().filter_map(|entry| match entry {
+            AgentThreadEntry::ToolCall(call)
+                if matches!(call.kind(), acp_v2::ToolKind::Execute) =>
+            {
+                Some((call, Self::compact_action_is_active(entry)))
+            }
+            _ => None,
+        });
+        let (call, _) = calls
+            .clone()
+            .find(|(_, active)| *active)
+            .or_else(|| calls.into_iter().next())?;
+        let source = call
+            .raw_input
+            .as_ref()
+            .and_then(|input| {
+                input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|source| !source.is_empty())
+                    .or_else(|| input.get("session")?.get("command")?.as_str())
+            })
+            .filter(|source| !source.is_empty())
+            .or_else(|| {
+                call.terminals()
+                    .next()
+                    .map(|terminal| terminal.read(cx).command().read(cx).source().as_ref())
+            })
+            .unwrap_or_default();
+        let source = source
+            .strip_prefix("```\n")
+            .and_then(|source| source.strip_suffix("\n```"))
+            .unwrap_or(source);
+        Some(render_terminal_command_icons(source, cx).into_any_element())
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -9369,43 +9416,106 @@ impl ThreadView {
                             })
                             .sum::<usize>();
                         let group_range = range.clone();
-                        let header = Self::message_disclosure(
-                            ("tool-group", index),
-                            format!(
-                                "Tool activity · {count} {}",
-                                if count == 1 { "action" } else { "actions" }
-                            ),
-                            group_icon,
-                            expanded,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.entry_view_state.update(cx, |state, _| {
-                                state.toggle_compact_group(group_range.start)
-                            });
-                            this.list_state.remeasure_items(group_range.clone());
-                            cx.notify();
-                        }));
+                        let label = format!(
+                            "Tool activity · {count} {}",
+                            if count == 1 { "action" } else { "actions" }
+                        );
+                        let chevron = if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        };
+                        let header = ButtonLike::new(("tool-group", index))
+                            .size(ButtonSize::Compact)
+                            .aria_label(label.clone())
+                            .aria_expanded(expanded)
+                            .tab_index(0isize)
+                            .child(
+                                Icon::new(group_icon)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                            .when_some(
+                                Self::compact_terminal_icons(&entries[range.clone()], cx),
+                                |button, icons| {
+                                    button.child(div().min_w_0().overflow_hidden().child(icons))
+                                },
+                            )
+                            .child(
+                                Icon::new(chevron)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.entry_view_state.update(cx, |state, _| {
+                                    state.toggle_compact_group(group_range.start)
+                                });
+                                this.list_state.remeasure_items(group_range.clone());
+                                cx.notify();
+                            }));
                         let mut group = v_flex().w_full().px_2().child(
                             div()
                                 .id(("tool-group-header", index))
                                 .debug_selector(move || format!("tool-group-header-{index}"))
                                 .child(header),
                         );
-                        if expanded {
-                            for (entry_index, entry) in
-                                entries.iter().enumerate().take(range.end).skip(range.start)
-                            {
-                                group =
-                                    group.child(div().id(("grouped-entry", entry_index)).child(
-                                        this.render_entry_with_activity(
-                                            entry_index,
-                                            entries.len(),
-                                            entry,
-                                            true,
-                                            window,
-                                            cx,
-                                        ),
-                                    ));
+                        for (entry_index, entry) in
+                            entries.iter().enumerate().take(range.end).skip(range.start)
+                        {
+                            if !expanded && !Self::compact_action_is_active(entry) {
+                                continue;
+                            }
+                            let preview_expanded = this
+                                .entry_view_state
+                                .read(cx)
+                                .is_compact_preview_expanded(entry_index);
+                            let card = div()
+                                .id(("grouped-entry", entry_index))
+                                .when(!expanded && !preview_expanded, |card| {
+                                    card.max_h(rems(12.)).overflow_y_scroll().debug_selector(
+                                        move || format!("active-tool-preview-{entry_index}"),
+                                    )
+                                })
+                                .child(this.render_entry_with_activity(
+                                    entry_index,
+                                    entries.len(),
+                                    entry,
+                                    true,
+                                    window,
+                                    cx,
+                                ));
+                            if expanded {
+                                group = group.child(card);
+                            } else {
+                                group = group.child(
+                                    v_flex().child(card).child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("active-tool-expand-{entry_index}")
+                                            })
+                                            .child(
+                                                Self::message_disclosure(
+                                                    ("active-tool-expand", entry_index),
+                                                    if preview_expanded {
+                                                        "Show less"
+                                                    } else {
+                                                        "Expand action"
+                                                    },
+                                                    IconName::ToolHammer,
+                                                    preview_expanded,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.entry_view_state.update(cx, |state, _| {
+                                                        state.toggle_compact_preview(entry_index);
+                                                    });
+                                                    this.list_state
+                                                        .remeasure_items(index..index + 1);
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                                );
                             }
                         }
                         return centered_container(group.into_any_element()).into_any_element();
@@ -11575,12 +11685,15 @@ impl ThreadView {
     ) -> Div {
         // The label's markdown source is a fenced code block (```\n...\n```);
         // strip the fences so the copy button yields just the command text.
+        fn unfenced(source: &str) -> &str {
+            source
+                .strip_prefix("```\n")
+                .and_then(|source| source.strip_suffix("\n```"))
+                .unwrap_or(source)
+        }
         let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+        let command_text = unfenced(command_source);
+        let command_text = command_text.to_owned();
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -11593,14 +11706,9 @@ impl ThreadView {
         style.code_block.margin = Default::default();
         style.code_block.background = None;
         style.code_block.border_widths = Default::default();
-        let run_command_label = preview_status.map(|(status_label, status_color)| {
+        let command_summary = preview_status.map(|(status_label, status_color)| {
             h_flex()
                 .gap_1p5()
-                .child(
-                    Icon::new(IconName::ToolTerminal)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
                 .child(
                     Label::new("Run Command")
                         .size(LabelSize::XSmall)
@@ -11634,7 +11742,7 @@ impl ThreadView {
             .py_1p5()
             .pl_2()
             .pr_6()
-            .children(run_command_label)
+            .children(command_summary)
             .child(markdown_element)
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
@@ -15440,6 +15548,45 @@ impl ThreadView {
             thread_store: self.input_thread_store.clone(),
             session_capabilities: self.session_capabilities.clone(),
         }
+    }
+
+    fn render_harness_chip_selector(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let thread = self.as_native_thread(cx)?;
+        let current = agent::HarnessChip::find(thread.read(cx).harness_chip(), cx);
+        let view = cx.entity().downgrade();
+        let options = agent::HarnessChip::available(cx)
+            .into_iter()
+            .map(|chip| {
+                let selected = chip.id == current.id;
+                let thread = thread.clone();
+                let view = view.clone();
+                ui::SelectMenuOption::new(chip.name, selected, move |_, cx| {
+                    thread.update(cx, |thread, cx| {
+                        thread.set_harness_chip(chip.id.clone(), cx)
+                    });
+                    view.update(cx, |_, cx| cx.notify()).ok();
+                })
+            })
+            .chain(std::iter::once(ui::SelectMenuOption::new(
+                "Configure…",
+                false,
+                move |window, cx| {
+                    window.dispatch_action(
+                        OpenSettingsAt {
+                            path: "agent.harness_chips".into(),
+                            target: None,
+                        }
+                        .boxed_clone(),
+                        cx,
+                    );
+                },
+            )))
+            .collect();
+        Some(ui::SelectMenu::new("harness-chip", current.name, options).tooltip("Harness chip"))
     }
 
     fn render_permission_tier_selector(

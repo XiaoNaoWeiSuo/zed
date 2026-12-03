@@ -1,12 +1,73 @@
 use std::time::Duration;
 
 use gpui::{AnyElement, ClickEvent, CursorStyle, Window};
+use shell_command_parser::{CommandDisplayPart, command_display_parts};
 use ui::{CommonAnimationExt, Disclosure, Divider, DividerColor, Tooltip, prelude::*};
 use util::time::duration_alt_display;
 
 const ELAPSED_DISPLAY_THRESHOLD: Duration = Duration::from_secs(10);
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+pub(crate) fn render_terminal_command_icons(source: &str, cx: &App) -> impl IntoElement {
+    const MAX_SOURCE_BYTES: usize = 4096;
+    const MAX_VISIBLE_PARTS: usize = 11;
+
+    let icon = |name| Icon::new(name).size(IconSize::Small).color(Color::Muted);
+    let row = h_flex().gap_1().flex_none();
+    let Some(parts) = (source.len() <= MAX_SOURCE_BYTES)
+        .then(|| command_display_parts(source))
+        .flatten()
+    else {
+        return row.child(icon(IconName::ToolTerminal));
+    };
+    let truncated = parts.len() > MAX_VISIBLE_PARTS;
+    row.children(
+        parts
+            .into_iter()
+            .take(MAX_VISIBLE_PARTS)
+            .enumerate()
+            .map(|(index, part)| match part {
+                CommandDisplayPart::Command(Some(name)) => div()
+                    .id(("terminal-command-icon", index))
+                    .tooltip(Tooltip::text(name.clone()))
+                    .child(icon(terminal_command_icon(&name)))
+                    .into_any_element(),
+                CommandDisplayPart::Command(None) => {
+                    icon(IconName::ToolTerminal).into_any_element()
+                }
+                CommandDisplayPart::Operator(operator) => Label::new(operator)
+                    .buffer_font(cx)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .into_any_element(),
+            }),
+    )
+    .when(truncated, |row| row.child(icon(IconName::Ellipsis)))
+}
+
+fn terminal_command_icon(name: &str) -> IconName {
+    match name.rsplit('/').next().unwrap_or(name) {
+        "git" => IconName::GitBranch,
+        "gh" => IconName::Github,
+        "cargo" | "rustc" => IconName::FileRust,
+        "make" | "cmake" | "ninja" => IconName::ToolHammer,
+        "npm" | "npx" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" => IconName::Box,
+        "node" | "deno" | "python" | "python3" | "ruby" => IconName::Code,
+        "ls" | "tree" => IconName::ListTree,
+        "cd" | "pwd" | "mkdir" => IconName::Folder,
+        "rg" | "grep" | "find" | "fd" => IconName::MagnifyingGlass,
+        "cat" | "bat" | "less" | "head" | "tail" => IconName::Reader,
+        "awk" | "sed" | "sort" | "uniq" => IconName::Filter,
+        "curl" | "wget" => IconName::CloudDownload,
+        "cp" => IconName::Copy,
+        "rm" | "rmdir" => IconName::Trash,
+        "jq" => IconName::Json,
+        "tar" | "zip" | "unzip" => IconName::Archive,
+        "docker" | "podman" => IconName::BoxOpen,
+        _ => IconName::ToolTerminal,
+    }
+}
 
 pub struct TerminalSandboxWarning {
     pub title: SharedString,

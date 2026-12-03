@@ -13,7 +13,7 @@ use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
 use agent_settings::{AgentProfileId, AgentSettings};
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
 use buffer_diff::BufferDiff;
@@ -913,6 +913,56 @@ impl ConversationView {
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())
+    }
+
+    pub(crate) fn wait_for_sibling_session(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<ThreadView>>> {
+        fn ready(view: &ConversationView) -> Option<Result<Entity<ThreadView>>> {
+            match &view.server_state {
+                ServerState::Loading { .. } => None,
+                ServerState::LoadError { error } => {
+                    Some(Err(anyhow!("Could not start sibling thread: {error}")))
+                }
+                ServerState::Connected(connected) if !connected.auth_state.is_ok() => Some(Err(
+                    anyhow!("Authenticate the agent in the sibling thread before starting work"),
+                )),
+                ServerState::Connected(_) => Some(
+                    view.root_thread_view()
+                        .context("The sibling thread did not receive a session"),
+                ),
+            }
+        }
+        if let Some(result) = ready(self) {
+            return Task::ready(result);
+        }
+
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut sender = Some(sender);
+        let observation = cx.observe_self(move |view, _| {
+            if let Some(result) = ready(view)
+                && let Some(sender) = sender.take()
+            {
+                sender.send(result).ok();
+            }
+        });
+        // The load waiter must not keep a dismissed sidebar thread alive.
+        let (released, release) = futures::channel::oneshot::channel::<()>();
+        let release_observation = cx.on_release(move |_, _| {
+            released.send(()).ok();
+        });
+        cx.spawn(async move |_, _| {
+            let _observations = (observation, release_observation);
+            match futures::future::select(receiver, release).await {
+                futures::future::Either::Left((result, _)) => {
+                    result.context("Sibling session load was abandoned")?
+                }
+                futures::future::Either::Right(_) => {
+                    Err(anyhow!("The sibling thread was closed before starting"))
+                }
+            }
+        })
     }
 
     pub fn root_thread_view(&self) -> Option<Entity<ThreadView>> {
@@ -12424,6 +12474,32 @@ pub(crate) mod tests {
         });
         let selector: &'static str =
             Box::leak(format!("tool-group-header-{index}").into_boxed_str());
+        let active_index = index + 2;
+        let preview: &'static str =
+            Box::leak(format!("active-tool-preview-{active_index}").into_boxed_str());
+        let toggle: &'static str =
+            Box::leak(format!("active-tool-expand-{active_index}").into_boxed_str());
+        let collapsed: &'static str =
+            Box::leak(format!("tool-call-{}-standalone", id.0).into_boxed_str());
+        assert!(cx.debug_bounds(collapsed).is_none());
+        let maximum_height = cx.update(|window, _| window.rem_size() * 12.);
+        assert!(
+            cx.debug_bounds(preview)
+                .expect("active preview")
+                .size
+                .height
+                <= maximum_height
+        );
+        for is_expanded in [true, false] {
+            let toggle_bounds = cx.debug_bounds(toggle).expect("active preview disclosure");
+            cx.simulate_click(
+                point(toggle_bounds.origin.x + px(30.), toggle_bounds.center().y),
+                gpui::Modifiers::default(),
+            );
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds(preview).is_none(), is_expanded);
+            assert!(cx.debug_bounds(collapsed).is_none());
+        }
         let header = cx.debug_bounds(selector).expect("compact tool group");
         cx.simulate_click(
             point(header.origin.x + px(30.), header.center().y),
@@ -12454,6 +12530,21 @@ pub(crate) mod tests {
                     .is_compact_group_expanded(index)
             )
         });
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        "pending",
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("complete active tool call");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(preview).is_none());
+        assert!(cx.debug_bounds(toggle).is_none());
         view.update_in(cx, |view, window, cx| {
             view.toggle_search(&crate::ToggleSearch, window, cx)
         });

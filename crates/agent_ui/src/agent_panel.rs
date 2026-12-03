@@ -1,7 +1,19 @@
-use std::{cell::Cell, fmt, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
-use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
-use agent::{ContextServerRegistry, SharedThread, ThreadStore};
+use acp_thread::{
+    AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, AssistantMessagePurpose,
+    MentionUri, SubmissionState, line_range_suffix,
+};
+use agent::{
+    ContextServerRegistry, SharedThread, SiblingThreadSnapshot, SiblingThreadState, ThreadStore,
+};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServer;
 use agent_settings::UserAgentsMd;
@@ -3288,6 +3300,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ThreadId {
+        self.create_retained_thread_with_options(options, source, window, cx)
+            .0
+    }
+
+    fn create_retained_thread_with_options(
+        &mut self,
+        options: CreateThreadOptions,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (ThreadId, Entity<ConversationView>, Agent) {
         let (agent, override_used) = if self.project.read(cx).is_via_collab() {
             (Agent::NativeAgent, false)
         } else if let Some(override_agent) = options.agent {
@@ -3301,7 +3324,7 @@ impl AgentPanel {
         // last-used-agent preference. Snapshot and restore both.
         let saved_selected_agent = override_used.then(|| self.selected_agent.clone());
         let thread = self.create_agent_thread_with_server(
-            agent,
+            agent.clone(),
             None,
             None,
             options.work_dirs,
@@ -3316,8 +3339,8 @@ impl AgentPanel {
             self.set_selected_agent_and_persist(original, cx);
         }
         let thread_id = thread.conversation_view.read(cx).thread_id;
-        self.insert_retained_thread(thread_id, thread.conversation_view, cx);
-        thread_id
+        self.insert_retained_thread(thread_id, thread.conversation_view.clone(), cx);
+        (thread_id, thread.conversation_view, agent)
     }
 
     pub fn activate_retained_thread(
@@ -4917,15 +4940,190 @@ impl AgentPanelSiblingHost {
     }
 }
 
+struct SiblingTurnObservation {
+    snapshot: Rc<RefCell<SiblingThreadSnapshot>>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl agent::SiblingThreadObservation for SiblingTurnObservation {
+    fn snapshot(&self) -> SiblingThreadSnapshot {
+        self.snapshot.borrow().clone()
+    }
+}
+
+fn start_sibling_turn(
+    view: Entity<ThreadView>,
+    prompt: String,
+    cx: &mut App,
+) -> Result<(acp_v2::SessionId, Rc<dyn agent::SiblingThreadObservation>)> {
+    use SiblingThreadState::*;
+
+    let thread = view.read(cx).thread.clone();
+    let (session_id, submission) = thread.update(cx, |thread, cx| {
+        anyhow::ensure!(
+            !thread
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                && thread.latest_submission_id().is_none()
+                && !thread.foreground_activity().is_active(),
+            "The sibling session already has activity. Its initial turn was not submitted",
+        );
+        let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))];
+        thread.validate_prompt_content(&content)?;
+        Ok::<_, anyhow::Error>((thread.session_id().clone(), thread.send(content, cx)))
+    })?;
+    let submission_id = submission.id;
+    let snapshot = Rc::new(RefCell::new(SiblingThreadSnapshot {
+        state: Running,
+        progress: None,
+        output: None,
+        error: None,
+    }));
+    let updates = cx.subscribe(&thread, {
+        let snapshot = snapshot.clone();
+        move |thread, event, cx| {
+            let mut snapshot = snapshot.borrow_mut();
+            if !matches!(snapshot.state, Running | WaitingForUser) {
+                return;
+            }
+            let thread = thread.read(cx);
+            if thread.latest_submission_id() != Some(submission_id) {
+                snapshot.state = Unavailable;
+                snapshot.error =
+                    Some("A later submission replaced observation of the initial turn".into());
+                return;
+            }
+            match event {
+                AcpThreadEvent::Stopped { stop_reason, .. } => {
+                    (snapshot.state, snapshot.error) = match stop_reason {
+                        Some(acp_v2::StopReason::Cancelled) => (Cancelled, None),
+                        Some(acp_v2::StopReason::EndTurn) | None => (Completed, None),
+                        Some(reason) => (Failed, Some(format!("Initial turn stopped: {reason:?}"))),
+                    };
+                    snapshot.output =
+                        sibling_turn_text(thread.entries(), AssistantMessagePurpose::Response);
+                }
+                AcpThreadEvent::ConnectionLost | AcpThreadEvent::LoadError(_) => {
+                    snapshot.state = Unavailable;
+                    snapshot.error = Some("The sibling session disconnected".into());
+                }
+                AcpThreadEvent::SubmissionUpdated(id) if *id == submission_id => {
+                    if let Some(record) = thread.submission(submission_id) {
+                        match &record.state {
+                            SubmissionState::Failed(error) => {
+                                snapshot.state = Failed;
+                                snapshot.error = Some(error.to_string());
+                            }
+                            SubmissionState::Cancelled => snapshot.state = Cancelled,
+                            SubmissionState::Disconnected { .. } => snapshot.state = Unavailable,
+                            _ => {}
+                        }
+                    }
+                }
+                AcpThreadEvent::NewEntry | AcpThreadEvent::EntryUpdated(_) => {
+                    if let Some(progress) =
+                        sibling_turn_text(thread.entries(), AssistantMessagePurpose::Progress)
+                    {
+                        snapshot.progress = Some(progress);
+                    }
+                }
+                AcpThreadEvent::StatusChanged
+                | AcpThreadEvent::ToolAuthorizationRequested(_)
+                | AcpThreadEvent::ToolAuthorizationReceived(_)
+                | AcpThreadEvent::ElicitationRequested(_)
+                | AcpThreadEvent::ElicitationResponded(_) => {
+                    snapshot.state = if thread.is_waiting_for_confirmation() {
+                        WaitingForUser
+                    } else {
+                        Running
+                    };
+                }
+                _ => {}
+            }
+        }
+    });
+    let release = cx.observe_release(&thread, {
+        let snapshot = snapshot.clone();
+        move |_, _| {
+            let mut snapshot = snapshot.borrow_mut();
+            if matches!(snapshot.state, Running | WaitingForUser) {
+                snapshot.state = Unavailable;
+                snapshot.error = Some("The sibling session was closed".into());
+            }
+        }
+    });
+    cx.spawn({
+        let view = view.downgrade();
+        let thread = thread.downgrade();
+        async move |cx| {
+            if let Err(error) = submission.await
+                && thread
+                    .read_with(cx, |thread, _| {
+                        thread.latest_submission_id() == Some(submission_id)
+                    })
+                    .unwrap_or(false)
+            {
+                view.update(cx, |view, cx| view.handle_thread_error(error, cx))
+                    .log_err();
+            }
+        }
+    })
+    .detach();
+    Ok((
+        session_id,
+        Rc::new(SiblingTurnObservation {
+            snapshot,
+            _subscriptions: [updates, release],
+        }),
+    ))
+}
+
+fn sibling_turn_text(
+    entries: &[AgentThreadEntry],
+    purpose: AssistantMessagePurpose,
+) -> Option<String> {
+    let mut entries = entries.iter();
+    entries.find(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
+    let text = entries
+        .take_while(|entry| !matches!(entry, AgentThreadEntry::UserMessage(_)))
+        .filter_map(|entry| match entry {
+            AgentThreadEntry::AssistantMessage(message) if !message.is_subagent_output => {
+                Some(&message.chunks)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|chunk| match chunk {
+            AssistantMessageChunk::Message { block, .. } if chunk.purpose() == purpose => {
+                Some(block.source_blocks())
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
 impl agent::SiblingThreadHost for AgentPanelSiblingHost {
     fn create_sibling_thread(
         &self,
+        source_project: Entity<Project>,
         request: agent::SiblingThreadRequest,
         cx: &mut gpui::AsyncApp,
     ) -> Task<Result<agent::SiblingThreadInfo>> {
         let panel = self.panel.clone();
         let window = self.window;
         cx.spawn(async move |cx| {
+            anyhow::ensure!(
+                panel.read_with(cx, |panel, _| panel.project == source_project)?,
+                "The sibling-thread host is not in the source project",
+            );
             let agent_choice = match request.agent_id.as_deref() {
                 None => None,
                 Some(id) if id == agent::ZED_AGENT_ID.as_ref() => Some(Agent::NativeAgent),
@@ -4955,17 +5153,10 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 }
             };
 
-            let initial_content = AgentInitialContent::ContentBlock {
-                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    request.prompt.clone(),
-                ))],
-                auto_submit: true,
-            };
-
             let title: SharedString = request.title.clone();
             let options = CreateThreadOptions {
                 title: Some(title.clone()),
-                initial_content: Some(initial_content),
+                initial_content: None,
                 agent: agent_choice.clone(),
                 model: request.model.clone(),
                 work_dirs: None,
@@ -5034,33 +5225,25 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             } else {
                 panel.clone()
             };
-            // Both the source panel and any newly-opened worktree workspace
-            // live in the same OS window (the new workspace is a tab on the
-            // existing MultiWorkspace), so the original window handle is
-            // still the right context for the `create_thread_with_options`
-            // call regardless of which panel ends up the target.
-            let target_window = window;
-
-            // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
+            let (session, resolved_agent_id) = window.update(cx, |_root, window, cx| {
                 target_panel.update(cx, |panel, cx| {
-                    panel.create_thread_with_options(
+                    let (_, view, agent) = panel.create_retained_thread_with_options(
                         options,
                         AgentThreadSource::AgentPanel,
                         window,
                         cx,
                     );
-                    let resolved_agent = agent_choice
-                        .clone()
-                        .unwrap_or_else(|| panel.selected_agent.clone());
-                    resolved_agent.id()
+                    let session = view.update(cx, |view, cx| view.wait_for_sibling_session(cx));
+                    (session, agent.id())
                 })
             })??;
+            let view = session.await?;
+            let (session_id, observation) =
+                cx.update(|cx| start_sibling_turn(view, request.prompt, cx))?;
 
             Ok(agent::SiblingThreadInfo {
+                session_id,
+                observation,
                 title,
                 agent_id: resolved_agent_id.0.to_string(),
                 model: request.model,
@@ -7182,6 +7365,7 @@ mod tests {
                         goal: None,
                         deferred_questions: Default::default(),
                         permission_tier: Default::default(),
+                        harness_chip: Default::default(),
                     },
                     PathList::default(),
                     cx,
@@ -11775,6 +11959,7 @@ mod tests {
             goal: None,
             deferred_questions: Default::default(),
             permission_tier: Default::default(),
+            harness_chip: Default::default(),
         };
 
         let thread_store = cx.update(|cx| ThreadStore::global(cx));
@@ -14810,6 +14995,127 @@ mod tests {
                 "destination panel's content should be preserved"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_sibling_host_returns_the_started_session(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        let mut async_cx = cx.to_async();
+        let (panel, mut cx) = setup_panel(cx).await;
+        let (host, project) = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            (
+                AgentPanelSiblingHost::new(cx.weak_entity(), window.window_handle()),
+                panel.project.clone(),
+            )
+        });
+        let info = host
+            .create_sibling_thread(
+                project,
+                agent::SiblingThreadRequest {
+                    title: "Sibling".into(),
+                    prompt: "Initial prompt".into(),
+                    agent_id: None,
+                    model: None,
+                    use_new_worktree: false,
+                    worktree_name: None,
+                    base_ref: None,
+                },
+                &mut async_cx,
+            )
+            .await
+            .expect("sibling session starts");
+        cx.run_until_parked();
+        let snapshot = info.observation.snapshot();
+        assert_eq!(snapshot.state, SiblingThreadState::Completed);
+        assert_eq!(snapshot.output.as_deref(), Some("Default response"));
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel
+                .retained_threads
+                .values()
+                .find_map(|view| {
+                    view.read(cx)
+                        .root_thread(cx)
+                        .filter(|thread| thread.read(cx).session_id() == &info.session_id)
+                })
+                .expect("the returned session belongs to the retained sibling")
+        });
+        thread.read_with(&cx, |thread, _| {
+            let Some(AgentThreadEntry::UserMessage(message)) = thread.entries().first() else {
+                panic!("the sibling received its initial prompt");
+            };
+            assert_eq!(
+                message.content.source_blocks(),
+                &[acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "Initial prompt"
+                ))]
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_sibling_initial_turn_is_observable(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let completion = connection.defer_next_prompt_response();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        let view = panel
+            .read_with(&cx, |panel, cx| panel.active_thread_view(cx))
+            .expect("active stub thread");
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        let (_, observation) = cx
+            .update(|_, cx| start_sibling_turn(view, "Initial prompt".into(), cx))
+            .expect("sibling turn starts");
+        assert_eq!(observation.snapshot().state, SiblingThreadState::Running);
+        assert!(observation.snapshot().output.is_none());
+        cx.run_until_parked();
+        thread
+            .update(&mut cx, |thread, cx| {
+                thread.append_assistant_text_with_purpose(
+                    acp_v2::MessageId::new("progress"),
+                    "checked files".into(),
+                    AssistantMessagePurpose::Progress,
+                    cx,
+                )?;
+                thread.append_assistant_text_with_purpose(
+                    acp_v2::MessageId::new("response"),
+                    "initial output".into(),
+                    AssistantMessagePurpose::Response,
+                    cx,
+                )
+            })
+            .expect("the stub emits initial-turn updates");
+        cx.run_until_parked();
+        let snapshot = observation.snapshot();
+        assert_eq!(
+            snapshot.progress.as_deref(),
+            Some("checked files"),
+            "{snapshot:?}"
+        );
+        assert!(
+            completion
+                .send(Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)))
+                .is_ok()
+        );
+        cx.run_until_parked();
+        let snapshot = observation.snapshot();
+        assert_eq!(snapshot.state, SiblingThreadState::Completed);
+        assert_eq!(snapshot.output.as_deref(), Some("initial output"));
+
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("later private output".into()),
+        )]);
+        thread
+            .update(&mut cx, |thread, cx| {
+                thread.send(vec!["Follow-up".into()], cx)
+            })
+            .await
+            .expect("follow-up completes");
+        assert_eq!(
+            observation.snapshot().output.as_deref(),
+            Some("initial output")
+        );
     }
 
     #[gpui::test]

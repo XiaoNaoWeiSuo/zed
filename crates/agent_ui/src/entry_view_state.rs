@@ -67,6 +67,7 @@ pub struct EntryViewState {
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     expanded_compact_groups: HashSet<usize>,
+    expanded_compact_previews: HashSet<usize>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
@@ -93,6 +94,7 @@ impl EntryViewState {
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
             expanded_compact_groups: HashSet::default(),
+            expanded_compact_previews: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
     }
@@ -112,6 +114,16 @@ impl EntryViewState {
     pub(crate) fn toggle_compact_group(&mut self, entry_ix: usize) {
         if !self.expanded_compact_groups.remove(&entry_ix) {
             self.expanded_compact_groups.insert(entry_ix);
+        }
+    }
+
+    pub(crate) fn is_compact_preview_expanded(&self, entry_ix: usize) -> bool {
+        self.expanded_compact_previews.contains(&entry_ix)
+    }
+
+    pub(crate) fn toggle_compact_preview(&mut self, entry_ix: usize) {
+        if !self.expanded_compact_previews.remove(&entry_ix) {
+            self.expanded_compact_previews.insert(entry_ix);
         }
     }
 
@@ -657,6 +669,12 @@ impl EntryViewState {
         self.entries.drain(range.clone());
         self.expanded_compact_groups = self
             .expanded_compact_groups
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
+
+        self.expanded_compact_previews = self
+            .expanded_compact_previews
             .iter()
             .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
             .collect();

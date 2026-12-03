@@ -1125,6 +1125,7 @@ mod tests {
         });
 
         let agent_settings = AgentSettings {
+            discoverable_tools: false,
             new_thread_in_worktree: false,
             remember_worktree_choice: false,
             enabled: true,

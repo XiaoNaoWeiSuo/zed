@@ -1,7 +1,7 @@
 use brush_parser::ast;
 use brush_parser::ast::SourceLocation;
 use brush_parser::word::WordPiece;
-use brush_parser::{Parser, ParserOptions, SourceInfo};
+use brush_parser::{Parser, ParserOptions, SourceInfo, Token, parse_tokens, uncached_tokenize_str};
 use std::io::BufReader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,108 @@ pub fn extract_commands(command: &str) -> Option<Vec<String>> {
     extract_commands_from_program(&program, &mut commands)?;
 
     Some(commands)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandDisplayPart {
+    Command(Option<String>),
+    Operator(&'static str),
+}
+
+/// Describes the top-level stages of a simple shell chain for display.
+/// Compound commands and parse failures have no summary.
+pub fn command_display_parts(source: &str) -> Option<Vec<CommandDisplayPart>> {
+    let options = ParserOptions::default();
+    let tokens = uncached_tokenize_str(source, &options.tokenizer_options()).ok()?;
+    let program = parse_tokens(&tokens, &options, &SourceInfo::default()).ok()?;
+    // Here-document bodies can reorder tokens relative to their source offsets.
+    let mut pipes: Vec<_> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Operator(operator, location) => match operator.as_str() {
+                "|" => Some((location.start.index, "|")),
+                "|&" => Some((location.start.index, "|&")),
+                _ => None,
+            },
+            Token::Word(..) => None,
+        })
+        .collect();
+    pipes.sort_unstable_by_key(|&(offset, _)| offset);
+
+    let mut lists = program
+        .complete_commands
+        .iter()
+        .flat_map(|list| &list.0)
+        .peekable();
+    let mut parts = Vec::new();
+
+    while let Some(ast::CompoundListItem(list, separator)) = lists.next() {
+        append_display_pipeline(&list.first, &pipes, &mut parts)?;
+        for continuation in &list.additional {
+            let (operator, pipeline) = match continuation {
+                ast::AndOr::And(pipeline) => ("&&", pipeline),
+                ast::AndOr::Or(pipeline) => ("||", pipeline),
+            };
+            parts.push(CommandDisplayPart::Operator(operator));
+            append_display_pipeline(pipeline, &pipes, &mut parts)?;
+        }
+        match separator {
+            ast::SeparatorOperator::Async => parts.push(CommandDisplayPart::Operator("&")),
+            ast::SeparatorOperator::Sequence if lists.peek().is_some() => {
+                parts.push(CommandDisplayPart::Operator(";"));
+            }
+            ast::SeparatorOperator::Sequence => {}
+        }
+    }
+
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn append_display_pipeline(
+    pipeline: &ast::Pipeline,
+    pipes: &[(usize, &'static str)],
+    parts: &mut Vec<CommandDisplayPart>,
+) -> Option<()> {
+    if pipeline.seq.is_empty() || pipeline.timed.is_some() || pipeline.bang {
+        return None;
+    }
+    let mut previous_word_end = None;
+    for command in &pipeline.seq {
+        let ast::Command::Simple(command) = command else {
+            return None;
+        };
+        let word = command.word_or_name.as_ref()?;
+        let location = word.location()?;
+        if let Some(previous_word_end) = previous_word_end {
+            parts.push(CommandDisplayPart::Operator(display_pipe_operator(
+                pipes,
+                previous_word_end,
+                location.start.index,
+            )?));
+        }
+        previous_word_end = Some(location.end.index);
+        let name = (word_validation(word) == TerminalProgramValidation::Safe)
+            .then(|| normalize_word(word))
+            .flatten();
+        parts.push(CommandDisplayPart::Command(name));
+    }
+    Some(())
+}
+
+fn display_pipe_operator(
+    pipes: &[(usize, &'static str)],
+    start: usize,
+    end: usize,
+) -> Option<&'static str> {
+    // Brush lowers `|&` to a redirect and drops the spelling from the AST.
+    // Use the tokens between the adjacent command names and fall back if nested
+    // syntax makes the separator ambiguous.
+    let first = pipes.partition_point(|&(offset, _)| offset < start);
+    let last = pipes.partition_point(|&(offset, _)| offset < end);
+    match pipes.get(first..last)? {
+        [(_, operator)] => Some(*operator),
+        _ => None,
+    }
 }
 
 pub fn extract_terminal_command_prefix(command: &str) -> Option<TerminalCommandPrefix> {
@@ -1108,6 +1210,78 @@ fn extract_commands_from_extended_test_expr_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_display_preserves_pipeline_and_chain_order() {
+        use CommandDisplayPart::{Command, Operator};
+
+        assert_eq!(
+            command_display_parts(
+                "LC_ALL=C /usr/bin/printf '%s' 'a | b && c' | rg x |& sort && git status || echo no; pwd &\nls"
+            ),
+            Some(vec![
+                Command(Some("/usr/bin/printf".into())),
+                Operator("|"),
+                Command(Some("rg".into())),
+                Operator("|&"),
+                Command(Some("sort".into())),
+                Operator("&&"),
+                Command(Some("git".into())),
+                Operator("||"),
+                Command(Some("echo".into())),
+                Operator(";"),
+                Command(Some("pwd".into())),
+                Operator("&"),
+                Command(Some("ls".into())),
+            ]),
+        );
+    }
+
+    #[test]
+    fn command_display_uses_top_level_words_and_operators() {
+        use CommandDisplayPart::{Command, Operator};
+
+        assert_eq!(
+            command_display_parts(
+                "'git' 2>&1 |\n cat \"$(echo 'a | b')\"  # ignored &&\n$COMMAND &"
+            ),
+            Some(vec![
+                Command(Some("git".into())),
+                Operator("|"),
+                Command(Some("cat".into())),
+                Operator(";"),
+                Command(None),
+                Operator("&"),
+            ]),
+        );
+    }
+
+    #[test]
+    fn command_display_skips_here_document_contents() {
+        use CommandDisplayPart::{Command, Operator};
+
+        assert_eq!(
+            command_display_parts("cat <<'END' |& rg hé\na | b && c\nEND\n"),
+            Some(vec![
+                Command(Some("cat".into())),
+                Operator("|&"),
+                Command(Some("rg".into())),
+            ]),
+        );
+    }
+
+    #[test]
+    fn command_display_falls_back_without_a_simple_chain() {
+        for source in [
+            "# comment",
+            "git |",
+            "git | (sort; uniq)",
+            "NAME=value",
+            "! git status",
+        ] {
+            assert_eq!(command_display_parts(source), None, "{source}");
+        }
+    }
 
     #[test]
     fn test_simple_command() {

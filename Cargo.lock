@@ -538,6 +538,7 @@ dependencies = [
  "serde_json_lenient",
  "settings",
  "settings_ui",
+ "shell_command_parser",
  "shlex 2.0.1",
  "streaming_diff",
  "task",

@@ -1858,6 +1858,7 @@ mod tests {
             goal: None,
             deferred_questions: Default::default(),
             permission_tier: Default::default(),
+            harness_chip: Default::default(),
         }
     }
 
