@@ -1,4 +1,5 @@
 mod db;
+pub mod harness_chip;
 mod legacy_thread;
 mod native_agent_server;
 pub mod outline;
@@ -18,6 +19,7 @@ mod tools;
 
 use context_server::ContextServerId;
 pub use db::*;
+pub use harness_chip::*;
 use itertools::Itertools;
 pub use native_agent_server::NativeAgentServer;
 use parking_lot::Mutex;
@@ -574,6 +576,7 @@ impl LanguageModels {
 pub trait SiblingThreadHost {
     fn create_sibling_thread(
         &self,
+        source_project: Entity<Project>,
         request: SiblingThreadRequest,
         cx: &mut AsyncApp,
     ) -> Task<Result<SiblingThreadInfo>>;
@@ -4138,11 +4141,21 @@ impl NativeThreadEnvironment {
         session_id: acp_v2::SessionId,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
-        let (subagent_thread, acp_thread) = self.agent.update(cx, |agent, _cx| {
+        let parent_thread_entity = self
+            .thread
+            .upgrade()
+            .context("Parent thread no longer exists")?;
+        let parent_id = parent_thread_entity.read(cx).id().clone();
+        let (subagent_thread, acp_thread) = self.agent.read_with(cx, |agent, cx| {
             let session = agent
                 .sessions
                 .get(&session_id)
-                .ok_or_else(|| anyhow!("No subagent session found with id {session_id}"))?;
+                .filter(|session| {
+                    session.thread.read(cx).parent_thread_id().as_ref() == Some(&parent_id)
+                })
+                .ok_or_else(|| {
+                    anyhow!("No subagent session with id {session_id} belongs to this thread")
+                })?;
             let acp_thread = session
                 .acp_thread
                 .upgrade()
@@ -4150,14 +4163,6 @@ impl NativeThreadEnvironment {
             anyhow::Ok((session.thread.clone(), acp_thread))
         })??;
 
-        let parent_thread_entity = self
-            .thread
-            .upgrade()
-            .context("Parent thread no longer exists")?;
-        anyhow::ensure!(
-            parent_thread_entity != subagent_thread,
-            "A subagent cannot resume its own parent session"
-        );
         let depth = subagent_thread.read(cx).depth();
 
         subagent_thread.update(cx, |thread, cx| {
@@ -4376,7 +4381,14 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             }
             Err(err) => return Task::ready(Err(err)),
         };
-        host.create_sibling_thread(request, cx)
+        let source_project = match self
+            .thread
+            .read_with(cx, |thread, _| thread.project().clone())
+        {
+            Ok(project) => project,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        host.create_sibling_thread(source_project, request, cx)
     }
 
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
@@ -10535,10 +10547,10 @@ mod internal_tests {
             .unwrap();
         cx.update(|cx| environment.resume_subagent_thread(child.id(), cx))
             .expect("resume the child");
-        // Resuming a session the parent did not create, including itself, must not make
-        // the parent own it: that would be a reference cycle or a self-update.
-        cx.update(|cx| environment.resume_subagent_thread(unrelated_session_id, cx))
-            .expect("resume an unrelated live session");
+        assert!(
+            cx.update(|cx| environment.resume_subagent_thread(unrelated_session_id, cx))
+                .is_err()
+        );
         assert!(
             cx.update(|cx| environment.resume_subagent_thread(parent_session_id, cx))
                 .is_err()
