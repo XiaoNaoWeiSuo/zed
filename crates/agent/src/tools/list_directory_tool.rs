@@ -1,6 +1,6 @@
 use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
-    resolve_global_skill_path, resolve_project_path,
+    list_project_roots_recovery, resolve_global_skill_path, resolve_project_read_path,
 };
 use crate::{
     AgentTool, ToolCallEventStream, ToolError, ToolErrorCategory, ToolInput, ToolRecovery,
@@ -49,9 +49,9 @@ fn parent_directory_recovery(path: &str) -> Vec<ToolRecovery> {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ListDirectoryToolInput {
-    /// The fully-qualified path of the directory to list in the project.
-    ///
-    /// This path should never be absolute, and the first component of the path should always be a root directory in a project, unless it's a global agent skill directory under `~/.agents/skills`.
+    /// The directory to list. Prefer a path starting with an open project root's name,
+    /// such as `directory1/src`. Absolute paths under an open project root are also accepted.
+    /// Use `.` to list the open project roots.
     ///
     /// <example>
     /// If the project has the following root directories:
@@ -245,12 +245,12 @@ impl AgentTool for ListDirectoryTool {
             if matches!(input.path.as_str(), "." | "" | "./" | "*") {
                 let output = project.read_with(cx, |project, cx| {
                     project
-                        .worktrees(cx)
+                        .visible_worktrees(cx)
                         .filter_map(|worktree| {
                             let worktree = worktree.read(cx);
                             let root_entry = worktree.root_entry()?;
                             if root_entry.is_dir() {
-                                Some(root_entry.path.display(worktree.path_style()))
+                                Some(worktree.root_name().display(worktree.path_style()))
                             } else {
                                 None
                             }
@@ -279,23 +279,17 @@ impl AgentTool for ListDirectoryTool {
             }
             let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
 
-            let (project_path, symlink_canonical_target) =
-                project.read_with(cx, |project, cx| -> anyhow::Result<_> {
-                    let resolved = resolve_project_path(project, &input.path, &canonical_roots, cx)?;
-                    Ok(match resolved {
-                        ResolvedProjectPath::Safe(path) => (path, None),
-                        ResolvedProjectPath::SymlinkEscape {
-                            project_path,
-                            canonical_target,
-                        } => (project_path, Some(canonical_target)),
-                    })
-                }).map_err(|error| {
-                    structured_list_error(
-                        ToolErrorCategory::InvalidInput,
-                        error,
-                        parent_directory_recovery(&input.path),
-                    )
-                })?;
+            let resolved = resolve_project_read_path(
+                &project, Path::new(&input.path), &canonical_roots, fs.as_ref(), cx,
+            ).await.map_err(|error| {
+                structured_list_error(ToolErrorCategory::InvalidInput, error, list_project_roots_recovery())
+            })?;
+            let (project_path, symlink_canonical_target) = match resolved {
+                ResolvedProjectPath::Safe(path) => (path, None),
+                ResolvedProjectPath::SymlinkEscape { project_path, canonical_target } => {
+                    (project_path, Some(canonical_target))
+                }
+            };
 
             // Check settings exclusions synchronously
             project.read_with(cx, |project, cx| -> std::result::Result<(), ToolError> {
@@ -556,6 +550,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, "project/empty_dir is empty.\n");
+    }
+
+    #[gpui::test]
+    async fn test_list_directory_absolute_parent_path(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/parent"),
+            json!({
+                "project": { "src": { "file.txt": "content" } },
+                "sibling": {}
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/parent/project").as_ref()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+        let list = |path: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ListDirectoryToolInput { path: path.into() }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+        };
+        let normal = list(path!("/parent/project/src"), cx)
+            .await
+            .expect("normal path");
+        assert!(normal.contains("file.txt"));
+        assert_eq!(
+            list(path!("/parent/project/../project/src"), cx).await,
+            Ok(normal)
+        );
+
+        let error = list(path!("/parent/project/../sibling"), cx)
+            .await
+            .expect_err("the sibling root is not open");
+        let error: ToolError = serde_json::from_str(&error).expect("structured directory error");
+        assert_eq!(error.category, ToolErrorCategory::InvalidInput);
+        let recovery = error.recover_with.first().expect("project root recovery");
+        assert_eq!(recovery.tool, "list_directory");
+        let path = recovery.arguments["path"].as_str().expect("recovery path");
+        assert_eq!(list(path, cx).await, Ok("project".into()));
     }
 
     #[gpui::test]

@@ -1,5 +1,5 @@
 use crate::{
-    Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision,
+    Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision, ToolRecovery,
     decide_permission_for_path, path_matches_always_confirm,
 };
 use agent_client_protocol::v2::schema as acp;
@@ -367,6 +367,53 @@ pub async fn sensitive_settings_kind(
     }
 
     None
+}
+
+pub(super) async fn resolve_project_read_path<C: gpui::AppContext>(
+    project: &Entity<Project>,
+    path: &Path,
+    canonical_worktree_roots: &[PathBuf],
+    fs: &dyn Fs,
+    cx: &C,
+) -> Result<ResolvedProjectPath> {
+    let resolve = |path: &Path| {
+        project.read_with(cx, |project, cx| {
+            resolve_project_path(project, path, canonical_worktree_roots, cx)
+        })
+    };
+    let original_error = match resolve(path) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+
+    if path.is_absolute()
+        && path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        && project.read_with(cx, |project, _| project.is_local())
+    {
+        let normalized = normalize_path(path);
+        if resolve(&normalized).is_ok()
+            && let Ok(target) = fs.canonicalize(path).await
+            && is_within_any_worktree(&target, canonical_worktree_roots)
+            // A component removed by `..` could be a symlink on disk.
+            && fs.canonicalize(&normalized).await.is_ok_and(|normalized_target| normalized_target == target)
+        {
+            return resolve(&normalized);
+        }
+    }
+
+    Err(anyhow!(
+        "{original_error}. Use a path under an open project root."
+    ))
+}
+
+pub(super) fn list_project_roots_recovery() -> Vec<ToolRecovery> {
+    vec![ToolRecovery {
+        tool: "list_directory".into(),
+        arguments: serde_json::json!({ "path": "." }),
+        reason: "List the open project roots to locate the intended path".into(),
+    }]
 }
 
 /// Resolves a path within the project, checking for symlink escapes.
@@ -1274,6 +1321,51 @@ mod tests {
                 resolved
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_resolve_project_read_path_preserves_absolute_parent_symlink_semantics(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().join("project");
+        let other_root = directory.path().join("other");
+        std::fs::create_dir(&root).expect("project root");
+        std::fs::create_dir_all(other_root.join("nested")).expect("symlink target");
+        std::fs::create_dir(other_root.join("project")).expect("other project directory");
+        std::fs::write(root.join("file.txt"), "project file").expect("project file");
+        std::fs::write(other_root.join("project/file.txt"), "other file").expect("other file");
+        std::os::unix::fs::symlink(other_root.join("nested"), directory.path().join("alias"))
+            .expect("symlink to nested directory");
+
+        let project_fs = FakeFs::new(cx.executor());
+        project_fs
+            .insert_tree(&root, json!({ "file.txt": "project file" }))
+            .await;
+        project_fs
+            .insert_tree(
+                &other_root,
+                json!({ "project": { "file.txt": "other file" } }),
+            )
+            .await;
+        let project = Project::test(project_fs, [root.as_path(), other_root.as_path()], cx).await;
+        let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.executor());
+        let roots = worktree_roots(&project, &fs, cx).await;
+        let ordinary = directory.path().join("project/../project/file.txt");
+        let through_symlink = directory.path().join("alias/../project/file.txt");
+        assert!(
+            resolve_project_read_path(&project, &ordinary, &roots, fs.as_ref(), cx)
+                .await
+                .is_ok()
+        );
+        assert!(
+            resolve_project_read_path(&project, &through_symlink, &roots, fs.as_ref(), cx)
+                .await
+                .is_err()
+        );
     }
 
     #[gpui::test]

@@ -222,7 +222,7 @@ async fn read_global_skill_file(
 
 use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
-    resolve_global_skill_path, resolve_project_path,
+    list_project_roots_recovery, resolve_global_skill_path, resolve_project_read_path,
 };
 use crate::{
     AgentTool, ToolCallEventStream, ToolError, ToolErrorCategory, ToolInput, ToolRecovery,
@@ -243,9 +243,8 @@ use crate::{
 /// The only supported path outside the project is `~/.agents/skills` or a descendant, for global agent skills.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ReadFileToolInput {
-    /// The relative path of the file to read.
-    ///
-    /// This path should never be absolute, and the first component of the path should always be a root directory in a project, unless it's a global agent skill under `~/.agents/skills`.
+    /// The file to read. Prefer a path starting with an open project root's name,
+    /// such as `directory1/file.txt`. Absolute paths under an open project root are also accepted.
     ///
     /// <example>
     /// If the project has the following root directories:
@@ -360,20 +359,23 @@ impl AgentTool for ReadFileTool {
 
             let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
 
-            let (project_path, symlink_canonical_target) =
-                project.read_with(cx, |project, cx| {
-                    let resolved =
-                        resolve_project_path(project, &input.path, &canonical_roots, cx)?;
-                    anyhow::Ok(match resolved {
-                        ResolvedProjectPath::Safe(path) => (path, None),
-                        ResolvedProjectPath::SymlinkEscape {
-                            project_path,
-                            canonical_target,
-                        } => (project_path, Some(canonical_target)),
-                    })
-                }).map_err(|error| {
-                    structured_read_failure(ToolErrorCategory::InvalidInput, error)
-                })?;
+            let resolved = resolve_project_read_path(
+                &project, Path::new(&input.path), &canonical_roots, fs.as_ref(), cx,
+            ).await.map_err(|error| {
+                structured_read_error(
+                    ToolErrorCategory::InvalidInput,
+                    error.to_string(),
+                    false,
+                    list_project_roots_recovery(),
+                    Some(ToolSideEffect::None),
+                )
+            })?;
+            let (project_path, symlink_canonical_target) = match resolved {
+                ResolvedProjectPath::Safe(path) => (path, None),
+                ResolvedProjectPath::SymlinkEscape { project_path, canonical_target } => {
+                    (project_path, Some(canonical_target))
+                }
+            };
 
             let abs_path = project
                 .read_with(cx, |project, cx| {
@@ -740,6 +742,53 @@ mod test {
         assert_eq!(error.category, ToolErrorCategory::NotFound);
         assert!(!error.retryable);
         assert_eq!(error.recover_with[0].tool, "list_directory");
+    }
+
+    #[gpui::test]
+    async fn test_read_file_absolute_parent_path(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/parent"),
+            json!({
+                "project": { "file.txt": "project contents" },
+                "sibling": { "file.txt": "outside contents" }
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/parent/project").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+        let read = |path: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: path.into(),
+                        start_line: Some(1),
+                        end_line: Some(1),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+        };
+        assert_eq!(
+            read(path!("/parent/project/../project/file.txt"), cx).await,
+            Ok("     1\tproject contents".into()),
+        );
+        let error = read(path!("/parent/project/../sibling/file.txt"), cx)
+            .await
+            .expect_err("the sibling root is not open");
+        let LanguageModelToolResultContent::Text(text) = error else {
+            panic!("Expected a text error");
+        };
+        let error: ToolError = serde_json::from_str(&text).expect("structured read error");
+        assert_eq!(error.category, ToolErrorCategory::InvalidInput);
+        assert_eq!(
+            error.recover_with.first().map(|step| &step.arguments),
+            Some(&serde_json::json!({ "path": "." }))
+        );
     }
 
     #[gpui::test]
