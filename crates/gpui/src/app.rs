@@ -459,7 +459,10 @@ type Listener = Box<dyn FnMut(&dyn Any, &mut App) -> bool + 'static>;
 type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
-type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
+type QuitHandler = (
+    &'static std::panic::Location<'static>,
+    Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>,
+);
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
@@ -1282,17 +1285,39 @@ impl App {
 
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
-        for observer in self.quit_observers.remove() {
-            futures.push(observer(self));
+        #[cfg(not(target_family = "wasm"))]
+        let mut pending = Vec::new();
+        for (location, observer) in self.quit_observers.remove() {
+            let future = observer(self);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let completed = Rc::new(Cell::new(false));
+                pending.push((location, completed.clone()));
+                futures.push(
+                    async move {
+                        future.await;
+                        completed.set(true);
+                    }
+                    .boxed_local(),
+                );
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _location = location;
+                futures.push(future);
+            }
         }
 
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
         if let Some(flushed) = hang_monitor_flush {
+            let completed = Rc::new(Cell::new(false));
+            pending.push((std::panic::Location::caller(), completed.clone()));
             futures.push(
                 async move {
                     if flushed.await.is_err() {
                         log::warn!("hang monitor exited before flushing");
                     }
+                    completed.set(true);
                 }
                 .boxed_local(),
             );
@@ -1310,7 +1335,15 @@ impl App {
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
             .is_err()
         {
-            log::error!("timed out waiting on app_will_quit");
+            let pending = pending
+                .into_iter()
+                .filter(|(_, completed)| !completed.get())
+                .map(|(location, _)| location.to_string())
+                .collect::<Vec<_>>();
+            log::error!(
+                "timed out waiting on app_will_quit after {SHUTDOWN_TIMEOUT:?}, pending handlers: {}",
+                pending.join(", ")
+            );
         }
         #[cfg(target_family = "wasm")]
         self.foreground_executor.spawn(futures).detach();
@@ -2864,6 +2897,7 @@ impl App {
 
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
         mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
@@ -2871,10 +2905,13 @@ impl App {
     where
         Fut: 'static + Future<Output = ()>,
     {
-        self.quit_observers.insert(Box::new(move |cx| {
-            let future = on_quit(cx);
-            future.boxed_local()
-        }))
+        self.quit_observers.insert((
+            std::panic::Location::caller(),
+            Box::new(move |cx| {
+                let future = on_quit(cx);
+                future.boxed_local()
+            }),
+        ))
     }
 
     /// Register a callback to be invoked when the application is about to restart.

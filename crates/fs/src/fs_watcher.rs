@@ -729,7 +729,13 @@ fn push_notify_event(
         // A rescan event names the subtrees that lost sync (FSEvents
         // `MustScanSubDirs`); only a pathless one (inotify queue overflow) means
         // the whole watched root is suspect.
-        if path_events.is_empty() {
+        if event.paths.is_empty()
+            || event
+                .paths
+                .iter()
+                .any(|path| path_is_under(root_path, SanitizedPath::new(path), case_insensitive))
+        {
+            path_events.clear();
             path_events.push(PathEvent {
                 path: watched_root.to_path_buf(),
                 kind: Some(PathEventKind::Rescan),
@@ -964,6 +970,9 @@ impl OsWatcher {
                 let mut rescan_history = diagnostics::RescanHistory::default();
                 while let Ok(first) = event_rx.recv().await {
                     dispatch_batch(kind, &state, &mut rescan_history, first, &event_rx);
+                    if !event_rx.is_empty() {
+                        smol::future::yield_now().await;
+                    }
                 }
             }
         });
@@ -1441,6 +1450,8 @@ fn dispatch(
     }
 }
 
+const MAX_WATCH_EVENTS_PER_BATCH: usize = 256;
+
 fn dispatch_batch(
     kind: OsWatcherKind,
     state: &Mutex<WatcherState>,
@@ -1454,7 +1465,10 @@ fn dispatch_batch(
     // all dispatched; ordinary events still run.
     let mut rescan_dispatched = false;
 
-    for event in std::iter::once(first).chain(std::iter::from_fn(|| event_rx.try_recv().ok())) {
+    for event in std::iter::once(first)
+        .chain(std::iter::from_fn(|| event_rx.try_recv().ok()))
+        .take(MAX_WATCH_EVENTS_PER_BATCH)
+    {
         if event
             .as_ref()
             .is_ok_and(|event| event.need_rescan() && event.paths.is_empty())
@@ -1469,7 +1483,7 @@ fn dispatch_batch(
         if let Ok(event) = &event
             && let Some(report) = rescan_history.record(event)
         {
-            log::error!("{kind:?} filesystem watcher requested rescan: {report}");
+            log::warn!("{kind:?} filesystem watcher requested rescan: {report}");
         }
         dispatch(kind, state, event);
     }
@@ -2253,6 +2267,52 @@ mod tests {
                 "/repo/b".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn watch_dispatch_leaves_excess_events_for_the_next_batch() {
+        let (watcher, fired) = recording_watcher();
+        let (sender, receiver) = async_channel::unbounded();
+        for _ in 0..MAX_WATCH_EVENTS_PER_BATCH {
+            sender
+                .try_send(Ok(modify_event("/repo/b/file.txt")))
+                .expect("queue event");
+        }
+        watcher.dispatch_batch(Ok(modify_event("/repo/b/file.txt")), &receiver);
+        assert_eq!(fired.lock().len(), MAX_WATCH_EVENTS_PER_BATCH);
+        assert_eq!(receiver.len(), 1);
+        watcher.dispatch_batch(receiver.try_recv().expect("remaining event"), &receiver);
+        assert_eq!(fired.lock().len(), MAX_WATCH_EVENTS_PER_BATCH + 1);
+    }
+
+    #[test]
+    fn named_rescans_only_enqueue_overlapping_paths() {
+        let (sender, _receiver) = smol::channel::unbounded();
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let root = Path::new("/repo/project");
+        let notify = |path: Option<&str>| {
+            let mut event =
+                notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            if let Some(path) = path {
+                event = event.add_path(PathBuf::from(path));
+            }
+            push_notify_event(
+                &sender,
+                &pending,
+                SanitizedPath::new(root),
+                false,
+                root,
+                &event,
+            );
+            std::mem::take(&mut *pending.lock())
+        };
+        assert!(notify(Some("/repo/other")).is_empty());
+        assert_eq!(
+            notify(Some("/repo/project/src")),
+            vec![rescan("/repo/project/src")]
+        );
+        assert_eq!(notify(Some("/repo")), vec![rescan("/repo/project")]);
+        assert_eq!(notify(None), vec![rescan("/repo/project")]);
     }
 
     #[test]

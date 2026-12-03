@@ -3806,7 +3806,16 @@ impl Editor {
             let highlights = if let Some(highlights) = cx.update(|cx| {
                 provider.document_highlights(&cursor_buffer, cursor_buffer_position, cx)
             }) {
-                highlights.await.log_err()
+                match highlights.await {
+                    Err(error)
+                        if error
+                            .downcast_ref::<lsp::ResponseError>()
+                            .is_some_and(lsp::ResponseError::is_request_denied) =>
+                    {
+                        None
+                    }
+                    result => result.log_err(),
+                }
             } else {
                 None
             };
