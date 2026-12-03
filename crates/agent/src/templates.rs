@@ -61,6 +61,7 @@ pub struct HarnessContextTemplate<'a> {
     #[serde(flatten)]
     pub project: &'a prompt_store::ProjectContext,
     pub available_tools: Vec<SharedString>,
+    pub discoverable_tools: bool,
     pub model_name: Option<String>,
     pub date: String,
     /// Contents of the user-global `~/.config/zed/AGENTS.md` file (or the
@@ -141,6 +142,7 @@ mod tests {
         HarnessContextTemplate {
             project,
             available_tools: tool_names(tools),
+            discoverable_tools: false,
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
             user_agents_md: user_agents_md.map(SharedString::from),

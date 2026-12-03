@@ -100,6 +100,8 @@ pub struct DbThread {
     pub deferred_questions: IndexMap<String, crate::DeferredQuestion>,
     #[serde(default)]
     pub permission_tier: crate::permission_tier::PermissionTier,
+    #[serde(default)]
+    pub harness_chip: String,
 }
 
 /// Serialized form of the sandbox permissions the user granted "for the rest of
@@ -188,6 +190,7 @@ impl SharedThread {
             goal: None,
             deferred_questions: Default::default(),
             permission_tier: Default::default(),
+            harness_chip: Default::default(),
         }
     }
 
@@ -456,6 +459,7 @@ impl DbThread {
             goal: None,
             deferred_questions: Default::default(),
             permission_tier: Default::default(),
+            harness_chip: Default::default(),
         })
     }
 }
@@ -1389,6 +1393,7 @@ mod tests {
             goal: None,
             deferred_questions: Default::default(),
             permission_tier: Default::default(),
+            harness_chip: Default::default(),
         }
     }
 

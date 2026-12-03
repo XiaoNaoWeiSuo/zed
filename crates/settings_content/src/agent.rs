@@ -274,6 +274,13 @@ pub struct AutoCompactSettingsContent {
     pub max_input_tokens: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessChipContent {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+}
+
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
@@ -386,6 +393,15 @@ pub struct AgentSettingsContent {
     ///
     /// Default: write
     pub default_profile: Option<Arc<str>>,
+    /// Discover project file and navigation tools through `help`.
+    /// Falls back to direct tools when the active profile does not provide `help`.
+    ///
+    /// Default: false
+    pub discoverable_tools: Option<bool>,
+    /// Custom Harness Chips for native agent conversations.
+    pub harness_chips: Option<Vec<HarnessChipContent>>,
+    /// IDs of built-in Harness Chips hidden from the selector.
+    pub disabled_harness_chips: Option<Vec<String>>,
     /// The available agent profiles.
     pub profiles: Option<IndexMap<Arc<str>, AgentProfileContent>>,
     /// Whether to show an operating system notification when the agent is waiting for user input.

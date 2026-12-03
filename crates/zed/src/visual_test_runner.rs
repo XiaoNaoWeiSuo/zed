@@ -2748,6 +2748,7 @@ fn run_multi_workspace_sidebar_visual_tests(
                             goal: None,
                             deferred_questions: Default::default(),
                             permission_tier: Default::default(),
+                            harness_chip: Default::default(),
                         },
                         path_list,
                         cx,

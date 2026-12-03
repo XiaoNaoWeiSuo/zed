@@ -13,6 +13,15 @@ The current project contains the following root directories:
 - `{{abs_path}}`
 {{/each}}
 
+{{#if discoverable_tools}}Project tools can be discovered with `help` and invoked with `help.invoke`. Use directly available tools normally.
+
+{{/if}}{{#if (contains available_tools 'read_file')}}
+Use the quickest reliable tool for the job. Project tools provide line-numbered reads, indexed search, and reviewed edits. Use the terminal for builds, tests, Git, and command pipelines when they are the better fit.{{#if (contains available_tools 'help')}} Batch independent project reads and searches with `help.calls` when that saves a step.{{/if}}
+{{/if}}
+{{#if (contains available_tools 'cross_root')}}
+For a task that needs a local dependency or sibling repository outside these roots, pass its absolute directory to `cross_root`. Full access authorizes this tool for the selected directory. Reuse its root with a root-relative path for reading or editing files.
+{{/if}}
+
 {{#if sandboxing}}
 {{#if (contains available_tools 'terminal')}}
 ## Runtime permissions

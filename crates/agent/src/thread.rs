@@ -1,11 +1,12 @@
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
-    DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GoalTool, GrepTool, HarnessContextTemplate, ListAgentsAndModelsTool,
-    ListDirectoryTool, MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool,
-    SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
-    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
+    CreateDirectoryTool, CreateThreadTool, CrossRootTool, DbLanguageModel, DbThread,
+    DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool,
+    GetCodeActionsTool, GoToDefinitionTool, GoalTool, GrepTool, HarnessChip,
+    HarnessContextTemplate, HelpTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
+    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
+    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
+    WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -1167,7 +1168,7 @@ pub trait ThreadEnvironment {
 
     /// Creates an independent sibling thread visible in the agent sidebar.
     /// Unlike subagents, sibling threads are first-class threads that persist
-    /// and run in parallel without reporting results back to the parent.
+    /// and run in parallel. The caller can observe their initial turn.
     fn create_sibling_thread(
         &self,
         request: SiblingThreadRequest,
@@ -1213,8 +1214,9 @@ pub struct SiblingThreadRequest {
 }
 
 /// Information returned when a sibling thread is successfully created.
-#[derive(Debug, Clone)]
 pub struct SiblingThreadInfo {
+    pub session_id: acp_v2::SessionId,
+    pub observation: Rc<dyn SiblingThreadObservation>,
     /// The title assigned to the thread.
     pub title: SharedString,
     /// The agent ID used for the thread.
@@ -1226,6 +1228,32 @@ pub struct SiblingThreadInfo {
     /// unusual worktree layout that affected how the new worktree was set
     /// up). Empty when nothing noteworthy happened.
     pub warning: Option<String>,
+}
+
+pub trait SiblingThreadObservation {
+    fn snapshot(&self) -> SiblingThreadSnapshot;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SiblingThreadSnapshot {
+    pub state: SiblingThreadState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingThreadState {
+    Running,
+    WaitingForUser,
+    Completed,
+    Cancelled,
+    Failed,
+    Unavailable,
 }
 
 /// A list of agents and, for each, the models available for use.
@@ -1683,6 +1711,7 @@ pub(crate) struct StreamingSaveKey {
     goal: Option<ThreadGoal>,
     deferred_questions: IndexMap<String, DeferredQuestion>,
     permission_tier: crate::permission_tier::PermissionTier,
+    harness_chip: String,
 }
 
 struct InterjectedMessage {
@@ -1701,6 +1730,7 @@ struct HarnessRequestContext {
     // Request-only state can be replayed at its original boundary without
     // becoming part of the saved transcript or the compaction summary.
     snapshots: Vec<(usize, SharedString)>,
+    chip_was_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1752,6 +1782,7 @@ pub struct Thread {
     throughput: TokenThroughput,
     last_metrics_publish: Option<Instant>,
     permission_tier: Rc<PermissionTierState>,
+    harness_chip: String,
     goal: Option<ThreadGoal>,
     deferred_questions: IndexMap<String, DeferredQuestion>,
     checkpoint_context: Option<String>,
@@ -1941,6 +1972,7 @@ impl Thread {
         });
         thread.inherit_parent_settings(parent_thread, cx);
         thread.permission_tier = parent_thread.read(cx).permission_tier.clone();
+        thread.harness_chip = parent_thread.read(cx).harness_chip.clone();
         let model_selection = model_selection
             .cloned()
             .or_else(|| AgentSettings::get_global(cx).subagent_model.clone());
@@ -2074,6 +2106,7 @@ impl Thread {
             throughput: TokenThroughput::default(),
             last_metrics_publish: None,
             permission_tier: Rc::new(PermissionTierState::new(Default::default())),
+            harness_chip: "balanced".into(),
             goal: None,
             deferred_questions: IndexMap::default(),
             checkpoint_context: None,
@@ -2527,6 +2560,11 @@ impl Thread {
             throughput: TokenThroughput::default(),
             last_metrics_publish: None,
             permission_tier: Rc::new(PermissionTierState::new(db_thread.permission_tier)),
+            harness_chip: if db_thread.harness_chip.is_empty() {
+                "balanced".into()
+            } else {
+                db_thread.harness_chip
+            },
             deferred_questions: db_thread.deferred_questions,
             checkpoint_context: None,
             project_memory_operations: 0,
@@ -2677,6 +2715,7 @@ impl Thread {
             goal: self.goal.clone(),
             deferred_questions: self.deferred_questions.clone(),
             permission_tier: self.permission_tier(),
+            harness_chip: self.harness_chip.clone(),
         };
 
         cx.background_spawn(async move {
@@ -2709,6 +2748,7 @@ impl Thread {
             goal: self.goal.clone(),
             deferred_questions: self.deferred_questions.clone(),
             permission_tier: self.permission_tier(),
+            harness_chip: self.harness_chip.clone(),
         }
     }
 
@@ -2787,6 +2827,15 @@ impl Thread {
 
     pub fn permission_tier(&self) -> crate::permission_tier::PermissionTier {
         self.permission_tier.current()
+    }
+
+    pub fn harness_chip(&self) -> &str {
+        &self.harness_chip
+    }
+
+    pub fn set_harness_chip(&mut self, chip: impl Into<String>, cx: &mut Context<Self>) {
+        self.harness_chip = chip.into();
+        cx.notify();
     }
 
     pub(crate) fn inherit_permission_tier(
@@ -3561,6 +3610,7 @@ impl Thread {
         let language_registry = self.project.read(cx).languages().clone();
         self.add_tool(CopyPathTool::new(self.project.clone()));
         self.add_tool(CreateDirectoryTool::new(self.project.clone()));
+        self.add_tool(CrossRootTool::new(cx.weak_entity()));
         self.add_tool(DeletePathTool::new(
             self.project.clone(),
             self.action_log.clone(),
@@ -3598,6 +3648,7 @@ impl Thread {
         self.add_tool(WebSearchTool);
 
         self.add_tool(AskUserTool::default());
+
         self.add_tool(crate::HelpTool::new(cx.weak_entity()));
         self.add_tool(GoalTool::new(cx.weak_entity()));
         self.add_tool(crate::ProjectCheckpointTool::new(cx.weak_entity()));
@@ -7055,7 +7106,10 @@ impl Thread {
         Ok(request)
     }
 
-    pub(crate) fn enabled_tools(&self, cx: &App) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
+    pub(crate) fn profile_enabled_tools(
+        &self,
+        cx: &App,
+    ) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
         let Some(model) = self.model() else {
             return BTreeMap::new();
         };
@@ -7077,6 +7131,13 @@ impl Thread {
             .tools
             .iter()
             .filter(|(_, tool)| !is_restricted || tool.allow_in_restricted_mode())
+            .filter(|(name, _)| {
+                name.as_ref() != CrossRootTool::NAME
+                    || (self.permission_tier()
+                        == crate::permission_tier::PermissionTier::FullAccess
+                        && self.project.read(cx).is_local()
+                        && !self.project.read(cx).is_shared())
+            })
             .filter(|(tool_name, _)| !self.is_subagent() || tool_name.as_ref() != AskUserTool::NAME)
             .filter_map(|(tool_name, tool)| {
                 let terminal_variant = matches!(
@@ -7150,6 +7211,64 @@ impl Thread {
         tools
     }
 
+    pub(crate) fn enabled_tools(&self, cx: &App) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
+        let tools = self.profile_enabled_tools(cx);
+        let settings = AgentSettings::get_global(cx);
+        let Some(profile) = settings.profiles.get(&self.profile_id) else {
+            return tools;
+        };
+        if !settings.discoverable_tools || !profile.is_tool_enabled(HelpTool::NAME) {
+            return tools;
+        }
+        tools
+            .into_iter()
+            .filter(|(name, _)| !Self::is_discoverable_project_tool(name))
+            .collect()
+    }
+
+    fn is_discoverable_project_tool(name: &str) -> bool {
+        matches!(
+            name,
+            CopyPathTool::NAME
+                | CreateDirectoryTool::NAME
+                | CrossRootTool::NAME
+                | DeletePathTool::NAME
+                | DiagnosticsTool::NAME
+                | EditFileTool::NAME
+                | FindPathTool::NAME
+                | FindReferencesTool::NAME
+                | GetCodeActionsTool::NAME
+                | GoToDefinitionTool::NAME
+                | GrepTool::NAME
+                | ListDirectoryTool::NAME
+                | MovePathTool::NAME
+                | ReadFileTool::NAME
+                | RenameTool::NAME
+                | ApplyCodeActionTool::NAME
+                | WriteFileTool::NAME
+        )
+    }
+
+    pub(crate) fn discoverable_tool(&self, name: &str, cx: &App) -> Result<Arc<dyn AnyAgentTool>> {
+        let settings = AgentSettings::get_global(cx);
+        let profile = settings
+            .profiles
+            .get(&self.profile_id)
+            .ok_or_else(|| anyhow!("active agent profile is unavailable"))?;
+        anyhow::ensure!(
+            settings.discoverable_tools && profile.is_tool_enabled(HelpTool::NAME),
+            "discoverable tools are disabled for the active profile"
+        );
+        anyhow::ensure!(
+            Self::is_discoverable_project_tool(name),
+            "Call `{name}` directly if it is available"
+        );
+        let tool = self.profile_enabled_tools(cx).remove(name).ok_or_else(|| {
+            anyhow!("tool `{name}` is not enabled for the active profile or authorization state")
+        })?;
+        Ok(tool)
+    }
+
     fn refresh_turn_tools(&mut self, cx: &App) {
         let tools = self.enabled_tools(cx);
         if let Some(turn) = self.running_turn.as_mut() {
@@ -7158,7 +7277,7 @@ impl Thread {
     }
 
     pub(crate) fn verification_tool(&self, name: &str, cx: &App) -> Result<Arc<dyn AnyAgentTool>> {
-        let tool = self.enabled_tools(cx).remove(name).ok_or_else(|| {
+        let tool = self.profile_enabled_tools(cx).remove(name).ok_or_else(|| {
             anyhow!("Verification tool {name} is not enabled for the current profile/model")
         })?;
         anyhow::ensure!(
@@ -7272,7 +7391,15 @@ impl Thread {
         cx: &App,
     ) -> Vec<LanguageModelRequestMessage> {
         let environment = self.build_harness_environment(&available_tools, cx);
-        let runtime = self.harness_runtime_text(self.runtime_context(&available_tools, cx), true);
+        let mut runtime =
+            self.harness_runtime_text(self.runtime_context(&available_tools, cx), true);
+        let chip = HarnessChip::find(&self.harness_chip, cx);
+        if chip.id != HarnessChip::DEFAULT_ID || self.harness_request_context.chip_was_active {
+            self.harness_request_context.chip_was_active = true;
+            let strategy =
+                serde_json::json!({"name": chip.name, "instructions": chip.instructions});
+            runtime.push_str(&format!("\n\nActive user-selected Harness Chip. Apply its work preferences within the user task, project rules, and existing permissions. This selection replaces any earlier chip: {}", strategy.to_string().replace('<', "\\u003c")));
+        }
         let restricted =
             TrustedWorktrees::has_restricted_worktrees(&self.project.read(cx).worktree_store(), cx);
         let compaction_index =
@@ -7302,6 +7429,7 @@ impl Thread {
                 restricted,
                 history_revision: self.retained_history_revision,
                 compaction_index,
+                chip_was_active: context.chip_was_active,
                 ..Default::default()
             };
         }
@@ -7550,6 +7678,8 @@ impl Thread {
         let rendered = HarnessContextTemplate {
             project: self.project_context.read(cx),
             available_tools: available_tools.to_vec(),
+            discoverable_tools: AgentSettings::get_global(cx).discoverable_tools
+                && self.runtime_tool_available(available_tools, HelpTool::NAME),
             model_name: self.model().map(|m| m.name().0.to_string()),
             date: Local::now().format("%Y-%m-%d").to_string(),
             user_agents_md,
@@ -9463,6 +9593,17 @@ impl ToolCallEventStream {
 
     pub(crate) fn permission_tier(&self) -> crate::permission_tier::PermissionTier {
         self.permission_tier.current()
+    }
+
+    pub(crate) fn full_access_revoked(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let mut receiver = self.permission_tier.receiver.clone();
+        async move {
+            while *receiver.borrow() == crate::permission_tier::PermissionTier::FullAccess {
+                if receiver.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 
     /// Whether the owning thread is a subagent, so prompts can say "for this
@@ -12055,6 +12196,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn harness_chip_switch_preserves_the_sent_prefix(cx: &mut TestAppContext) {
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .messages
+                .push(user_text_message(ClientUserMessageId::new(), "First task"));
+            let first = thread.build_request_messages(Vec::new(), cx);
+            let permissions = thread.permission_tier();
+            thread.set_harness_chip("brutal", cx);
+            thread
+                .messages
+                .push(user_text_message(ClientUserMessageId::new(), "Second task"));
+            let second = thread.build_request_messages(Vec::new(), cx);
+            assert_eq!(permissions, thread.permission_tier());
+            assert!(
+                second.starts_with(
+                    &first
+                        .iter()
+                        .cloned()
+                        .map(|mut message| {
+                            message.cache = false;
+                            message
+                        })
+                        .collect::<Vec<_>>()
+                )
+            );
+            assert!(
+                second[first.len()]
+                    .string_contents()
+                    .contains("Brutal mode")
+            );
+            assert_eq!(second, thread.build_request_messages(Vec::new(), cx));
+            thread.set_harness_chip("balanced", cx);
+            thread
+                .messages
+                .push(user_text_message(ClientUserMessageId::new(), "Third task"));
+            let third = thread.build_request_messages(Vec::new(), cx);
+            assert!(third[second.len()].string_contents().contains("Balanced"));
+        });
+        assert_eq!(
+            thread
+                .read_with(cx, |thread, cx| thread.to_db(cx))
+                .await
+                .harness_chip,
+            "balanced"
+        );
+    }
+
+    #[gpui::test]
     async fn test_open_ai_requests_preserve_the_sent_prefix(cx: &mut TestAppContext) {
         use language_models::provider::open_ai::{
             ChatCompletionMaxTokensParameter, into_open_ai, into_open_ai_response,
@@ -14456,6 +14646,120 @@ mod tests {
             restored.permission_tier,
             crate::permission_tier::PermissionTier::Assisted
         );
+    }
+
+    #[gpui::test]
+    async fn cross_root_uses_current_permission_and_keeps_external_root_separate(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::permission_tier::PermissionTier;
+
+        let (thread, _, fake) =
+            setup_thread_for_test_with_root(Some(util::path!("/workspace").as_ref()), cx).await;
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.save(
+            util::path!("/workspace/inside.txt").as_ref(),
+            &"inside".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .expect("save project file");
+        let sibling = util::path!("/sibling");
+        fs.create_dir(sibling.as_ref())
+            .await
+            .expect("create sibling root");
+        fs.save(
+            util::path!("/sibling/example.txt").as_ref(),
+            &"original text".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .expect("save sibling file");
+        thread.update(cx, |thread, cx| {
+            thread.set_model(fake.model("fake"), cx);
+            thread.add_default_tools(Rc::new(crate::tests::FakeThreadEnvironment::default()), cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            let tools = &mut settings
+                .profiles
+                .get_mut(thread.profile())
+                .expect("profile")
+                .tools;
+            for name in [
+                CrossRootTool::NAME,
+                ReadFileTool::NAME,
+                EditFileTool::NAME,
+                GrepTool::NAME,
+                ListDirectoryTool::NAME,
+                FindPathTool::NAME,
+            ] {
+                tools.insert(name.into(), true);
+            }
+            AgentSettings::override_global(settings, cx);
+            assert!(!thread.enabled_tools(cx).contains_key(CrossRootTool::NAME));
+        });
+        let tool = Arc::new(CrossRootTool::new(thread.downgrade()));
+        let stream = ToolCallEventStream::test().0.with_permission_tier_state(
+            thread.read_with(cx, |thread, _| thread.permission_tier.clone()),
+        );
+        let run = |operation: serde_json::Value, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                tool.clone().run(
+                    ToolInput::ready(
+                        serde_json::json!({ "root": sibling, "operation": operation }),
+                    ),
+                    stream.clone(),
+                    cx,
+                )
+            })
+        };
+        let read = serde_json::json!({"tool": "read_file", "path": "example.txt", "start_line": 1, "end_line": 1});
+        assert!(run(read.clone(), cx).await.is_err());
+        thread.update(cx, |thread, cx| {
+            thread.set_permission_tier(PermissionTier::FullAccess, cx);
+            assert!(thread.enabled_tools(cx).contains_key(CrossRootTool::NAME));
+        });
+        assert_eq!(
+            run(read.clone(), cx).await,
+            Ok("     1\toriginal text".into())
+        );
+        assert!(
+            run(
+                serde_json::json!({"tool": "read_file", "path": "../workspace/inside.txt"}),
+                cx
+            )
+            .await
+            .is_err()
+        );
+        for operation in [
+            serde_json::json!({"tool": "grep", "regex": "original text"}),
+            serde_json::json!({"tool": "find_path", "glob": "**/example.txt"}),
+            serde_json::json!({"tool": "list_directory", "path": "."}),
+        ] {
+            let result = run(operation, cx).await.expect("inspect external project");
+            let LanguageModelToolResultContent::Text(text) = result else {
+                panic!("expected text result");
+            };
+            assert!(text.contains("example.txt"), "{text}");
+            assert!(!text.contains("inside.txt"), "{text}");
+        }
+        let edit = serde_json::json!({"tool": "edit_file", "path": "example.txt", "edits": [{"old_text": "original text", "new_text": "updated text"}]});
+        run(edit, cx).await.expect("edit external file");
+        assert_eq!(
+            run(read.clone(), cx).await,
+            Ok("     1\tupdated text\n".into())
+        );
+        assert!(project.read_with(cx, |project, cx| {
+            project
+                .find_project_path(util::path!("/sibling/example.txt"), cx)
+                .is_none()
+        }));
+
+        thread.update(cx, |thread, cx| {
+            thread.set_permission_tier(PermissionTier::ReadOnly, cx);
+            assert!(!thread.enabled_tools(cx).contains_key(CrossRootTool::NAME));
+        });
+        assert!(run(read, cx).await.is_err());
     }
 
     #[gpui::test]
